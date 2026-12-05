@@ -21,10 +21,10 @@ export type GroupState = {
   options: Record<string, number | boolean | string>;
 };
 
-export const TYPE_META: Record<MediaType, { label: string; icon: string; fileIcon: string; dot: string }> = {
-  video: { label: 'Video', icon: 'video', fileIcon: 'file-video', dot: 'bg-sky-500' },
-  audio: { label: 'Audio', icon: 'music', fileIcon: 'file-audio', dot: 'bg-rose-500' },
-  image: { label: 'Image', icon: 'image', fileIcon: 'file-image', dot: 'bg-amber-500' }
+export const TYPE_META: Record<MediaType, { label: string; fileIcon: string }> = {
+  video: { label: 'Video', fileIcon: 'file-video' },
+  audio: { label: 'Audio', fileIcon: 'file-audio' },
+  image: { label: 'Image', fileIcon: 'file-image' }
 };
 
 export function outputSummary(config: AppConfig, state: Pick<GroupState, 'targetFormat' | 'preset'>) {
@@ -51,7 +51,7 @@ export function outputPanel({ config, types, active, state }: PanelInput) {
             ({ type, count }) => `
           <label>
             <input type="radio" name="settings-type" value="${type}" ${type === active ? 'checked' : ''} data-settings-type />
-            <span class="flex items-center gap-1.5"><span class="h-1.5 w-1.5 rounded-full ${TYPE_META[type].dot}"></span>${TYPE_META[type].label} <span class="num text-faint">${count}</span></span>
+            <span class="flex items-center gap-1.5">${TYPE_META[type].label} <span class="num text-faint">${count}</span></span>
           </label>`
           )
           .join('')}
@@ -61,13 +61,13 @@ export function outputPanel({ config, types, active, state }: PanelInput) {
     <div class="space-y-5">
       ${formatPicker(config, active, state)}
       ${presetPicker(config, active, state)}
-      ${presetSummaryBlock(config, active, state)}
-      <details class="group rounded-xl border border-line" ${state.advanced ? 'open' : ''} data-advanced="${active}">
-        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-sm font-medium text-muted hover:text-ink">
-          <span class="flex items-center gap-2"><i data-lucide="sliders-horizontal" class="h-4 w-4"></i>Fine-tune</span>
+      <details class="group border-y border-line" ${state.advanced ? 'open' : ''} data-advanced="${active}">
+        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 py-2.5 text-sm font-medium text-muted hover:text-ink">
+          <span>Fine-tune</span>
           <i data-lucide="chevron-down" class="h-4 w-4 transition-transform group-open:rotate-180"></i>
         </summary>
-        <div class="grid gap-3 border-t border-line px-3.5 py-3.5">
+        <div class="grid gap-3 pb-3.5">
+          ${presetSummaryBlock(config, active, state)}
           ${advancedControls(active, state, config)}
           <p class="text-xs text-faint">Leave a field empty to use the preset value.</p>
         </div>
@@ -86,7 +86,7 @@ function formatPicker(config: AppConfig, type: MediaType, state: GroupState) {
   const ordered = [...groups.entries()].sort(([a], [b]) => (a === type ? -1 : b === type ? 1 : 0));
   return `
     <fieldset>
-      <legend class="label">Convert to</legend>
+      <legend class="eyebrow mb-2.5">Convert to</legend>
       <div class="space-y-3">
         ${ordered
           .map(
@@ -115,7 +115,7 @@ function presetPicker(config: AppConfig, type: MediaType, state: GroupState) {
   const presets = config.catalog.presets;
   return `
     <fieldset>
-      <legend class="label">Quality</legend>
+      <legend class="eyebrow mb-1">Quality</legend>
       <div class="seg" style="grid-template-columns: repeat(${presets.length}, minmax(0, 1fr))" role="radiogroup" aria-label="Quality preset">
         ${presets
           .map((id) => {
@@ -139,18 +139,15 @@ export function presetHint(config: AppConfig, presetId: string, type: MediaType,
   if (key === 'gif') return value('maxWidth') ? `${value('maxWidth')}px` : '';
   if (key === 'video') return value('maxHeight') ? `≤${value('maxHeight')}p` : '';
   if (key === 'image') return value('quality') ? `${value('quality')}%` : '';
-  return 'same';
+  return '';
 }
 
 function presetSummaryBlock(config: AppConfig, type: MediaType, state: GroupState) {
   const format = formatById(config.catalog, state.targetFormat);
   const effect = presetEffectFor(config.catalog, state.preset, type, state.targetFormat);
-  const preset = presetById(config.catalog, state.preset);
   const rows = presetSummaryRows(type, state.options, format, effect).filter((row) => row.label !== 'Output');
   return `
-    <div class="rounded-xl bg-sunken/70 px-3.5 py-3" aria-live="polite">
-      <p class="text-[13px] text-muted">${escapeHTML(effect?.summary || preset?.summary || 'Preset defaults')}</p>
-      <dl class="mt-2 grid gap-1 text-[13px]">
+      <dl class="grid gap-1 border-b border-line pb-3 text-[13px]" aria-live="polite" aria-label="Effective settings">
         ${rows
           .map(
             (row) => `
@@ -160,8 +157,7 @@ function presetSummaryBlock(config: AppConfig, type: MediaType, state: GroupStat
           </div>`
           )
           .join('')}
-      </dl>
-    </div>`;
+      </dl>`;
 }
 
 function advancedControls(type: MediaType, state: GroupState, config: AppConfig) {

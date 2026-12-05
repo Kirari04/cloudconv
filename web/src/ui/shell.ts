@@ -3,8 +3,8 @@ import { escapeHTML } from './dom';
 
 export const brandMark = `
   <svg viewBox="0 0 32 32" class="h-8 w-8 shrink-0" aria-hidden="true">
-    <rect width="32" height="32" rx="9" class="fill-ink"></rect>
-    <path d="M9 12.5h12.5l-3.5-3.5M23 19.5H10.5l3.5 3.5" fill="none" stroke="rgb(var(--signal))" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"></path>
+    <rect width="32" height="32" rx="6" class="fill-signal-ink"></rect>
+    <path d="M9 12.5h12.5l-3.5-3.5M23 19.5H10.5l3.5 3.5" fill="none" stroke="rgb(var(--canvas))" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"></path>
   </svg>`;
 
 export function brand(sub = '') {
@@ -31,7 +31,7 @@ export function appHeader(config: AppConfig) {
               ? `
                 <span class="hidden max-w-[14rem] truncate px-2 text-[13px] text-muted md:inline" title="${escapeHTML(user.email)}">${escapeHTML(user.email)}</span>
                 <button class="btn btn-ghost btn-sm" type="button" data-logout aria-label="Sign out"><i data-lucide="log-out"></i><span class="hidden sm:inline">Sign out</span></button>`
-              : `<a class="btn btn-secondary btn-sm" href="/login"><i data-lucide="log-in"></i>Sign in</a>`
+              : `<a class="btn btn-ghost btn-sm" href="/login">Sign in<i data-lucide="arrow-right"></i></a>`
           }
         </nav>
       </div>

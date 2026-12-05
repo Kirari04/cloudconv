@@ -11,7 +11,7 @@ export type TableColumn<T> = {
   label: string;
   render: (row: T) => string;
   className?: string;
-  /** Shown as the card title on small screens. */
+  /** Shown first in the stacked row on small screens. */
   primary?: boolean;
   actions?: boolean;
 };
@@ -28,7 +28,7 @@ export function pageHeader(title: string, description: string, actions = '') {
   return `
     <header class="mb-6 flex flex-wrap items-end justify-between gap-4">
       <div class="min-w-0">
-        <h1 class="text-2xl font-semibold tracking-tight">${escapeHTML(title)}</h1>
+        <h1 class="section-title">${escapeHTML(title)}</h1>
         ${description ? `<p class="mt-1 text-sm text-muted">${escapeHTML(description)}</p>` : ''}
       </div>
       ${actions ? `<div class="flex flex-wrap items-center gap-2">${actions}</div>` : ''}
@@ -36,10 +36,9 @@ export function pageHeader(title: string, description: string, actions = '') {
 }
 
 export function renderTable<T>(columns: TableColumn<T>[], rows: T[], empty: EmptyState | string = 'No records found.') {
-  if (rows.length === 0) return `<div class="card">${emptyState(typeof empty === 'string' ? { title: empty } : empty)}</div>`;
+  if (rows.length === 0) return emptyState(typeof empty === 'string' ? { title: empty } : empty);
   return `
-    <div class="card overflow-hidden">
-      <div class="md:overflow-x-auto">
+    <div class="border-y border-line md:overflow-x-auto">
         <table class="table">
           <thead><tr>${columns.map((column) => `<th scope="col" class="${column.className || ''}">${column.actions ? `<span class="sr-only">${escapeHTML(column.label)}</span>` : escapeHTML(column.label)}</th>`).join('')}</tr></thead>
           <tbody>
@@ -58,15 +57,14 @@ export function renderTable<T>(columns: TableColumn<T>[], rows: T[], empty: Empt
               .join('')}
           </tbody>
         </table>
-      </div>
     </div>`;
 }
 
 export function emptyState({ icon = 'inbox', title, text = '', filtered = false }: EmptyState) {
   return `
-    <div class="flex flex-col items-center px-6 py-14 text-center">
-      <span class="grid h-11 w-11 place-items-center rounded-xl bg-sunken text-faint"><i data-lucide="${icon}" class="h-5 w-5"></i></span>
-      <p class="mt-3 font-medium">${escapeHTML(title)}</p>
+    <div class="flex flex-col items-start border-y border-line py-6">
+      <i data-lucide="${icon}" class="mb-2 h-5 w-5 text-faint"></i>
+      <p class="font-medium">${escapeHTML(title)}</p>
       ${text ? `<p class="mt-1 max-w-sm text-sm text-muted">${escapeHTML(text)}</p>` : ''}
       ${filtered ? `<button type="button" class="btn btn-secondary btn-sm mt-4" data-clear-filters><i data-lucide="filter-x"></i>Clear filters</button>` : ''}
     </div>`;
@@ -74,9 +72,9 @@ export function emptyState({ icon = 'inbox', title, text = '', filtered = false 
 
 export function errorState(message: string) {
   return `
-    <div class="card flex flex-col items-center px-6 py-14 text-center">
-      <span class="grid h-11 w-11 place-items-center rounded-xl bg-danger-soft text-danger"><i data-lucide="triangle-alert" class="h-5 w-5"></i></span>
-      <p class="mt-3 font-medium">Could not load this page</p>
+    <div class="flex flex-col items-start border-y border-line py-6">
+      <i data-lucide="triangle-alert" class="mb-2 h-5 w-5 text-danger"></i>
+      <p class="font-medium">Could not load this page</p>
       <p class="mt-1 max-w-sm text-sm text-muted">${escapeHTML(message)}</p>
       <button type="button" class="btn btn-secondary btn-sm mt-4" data-reload><i data-lucide="rotate-cw"></i>Try again</button>
     </div>`;
@@ -87,7 +85,7 @@ export function loadingState() {
     <div aria-hidden="true">
       <div class="skeleton mb-2 h-7 w-48"></div>
       <div class="skeleton mb-8 h-4 w-80 max-w-full"></div>
-      <div class="card space-y-3 p-5">
+      <div class="space-y-3 border-y border-line py-5">
         ${Array.from({ length: 5 }, () => '<div class="skeleton h-9"></div>').join('')}
       </div>
     </div>
@@ -211,7 +209,7 @@ export function plainDateTime(value: unknown) {
 }
 
 export function shortID(value: string, length = 8) {
-  return `<code class="num rounded bg-sunken px-1.5 py-0.5 text-[12px] text-muted" title="${escapeHTML(value)}">${escapeHTML(value.slice(0, length))}</code>`;
+  return `<code class="font-mono text-[12px] text-muted" title="${escapeHTML(value)}">${escapeHTML(value.slice(0, length))}</code>`;
 }
 
 /** A short ID that copies the full value when clicked. */

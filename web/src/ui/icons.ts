@@ -1,6 +1,9 @@
 import {
   Activity,
   ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  ArrowUpRight,
   ArrowRightLeft,
   Ban,
   ChevronDown,
@@ -63,6 +66,9 @@ import {
 const icons = {
   Activity,
   ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  ArrowUpRight,
   ArrowRightLeft,
   Ban,
   ChevronDown,

@@ -104,13 +104,13 @@ function renderGroup(groupId: SettingGroup, keys: string[]) {
     <section id="settings-${groupId}" class="scroll-mt-8" aria-labelledby="settings-${groupId}-title">
       <h2 id="settings-${groupId}-title" class="font-semibold">${escapeHTML(group.label)}</h2>
       <p class="mb-3 mt-0.5 text-[13px] text-muted">${escapeHTML(group.description)}</p>
-      <div class="card divide-y divide-line">
+      <div class="divide-y divide-line border-y border-line">
         ${keys
           .map((key) => {
             const meta = metaFor(key);
             const value = savedSettings[key] ?? DEFAULT_SETTINGS[key] ?? '';
             return `
-            <div class="grid gap-3 px-4 py-4 sm:grid-cols-[minmax(0,1fr)_15rem] sm:items-center sm:gap-6 sm:px-5" data-setting-row="${escapeHTML(key)}">
+            <div class="grid gap-3 py-4 sm:grid-cols-[minmax(0,1fr)_15rem] sm:items-center sm:gap-6" data-setting-row="${escapeHTML(key)}">
               <div class="min-w-0">
                 <label class="flex items-center gap-2 text-sm font-medium" for="setting-${escapeHTML(key)}">${escapeHTML(meta.label)}<span class="hidden h-1.5 w-1.5 rounded-full bg-signal" data-changed-dot title="Changed"></span></label>
                 ${meta.description ? `<p class="mt-0.5 text-[13px] text-muted">${escapeHTML(meta.description)}</p>` : ''}

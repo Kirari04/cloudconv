@@ -58,7 +58,7 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
     <div class="flex min-h-screen flex-col">
       ${appHeader(config)}
       <main id="main" class="flex-1 pb-28 lg:pb-0">
-        <div class="wrap py-8 sm:py-10" id="workspace"></div>
+        <div class="wrap py-8 sm:py-10 lg:py-12" id="workspace"></div>
       </main>
       <footer class="border-t border-line/70">
         <div class="wrap flex flex-wrap items-center justify-between gap-3 py-4 text-xs text-faint">
@@ -189,7 +189,6 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
 
   function presentTypes(): MediaType[] {
     const present = new Set(items.filter((item) => canStart(item)).map((item) => item.type));
-    if (present.size === 0) items.forEach((item) => item.type !== 'unknown' && present.add(item.type));
     return MEDIA_TYPES.filter((type) => present.has(type));
   }
 
@@ -204,7 +203,7 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
     }
     renderAll();
     pump();
-    workspace.querySelector<HTMLElement>(`[data-row="${startable[0].id}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    focusRow(startable[0].id);
   }
 
   function pump() {
@@ -404,18 +403,18 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
   function emptyView() {
     const formats = (type: MediaType) => formatsFor(config.catalog, type).map((format) => format.id.toUpperCase());
     return `
-      <section class="mx-auto max-w-3xl" aria-labelledby="page-title">
-        <h1 id="page-title" class="text-balance text-3xl font-semibold tracking-tight sm:text-[40px] sm:leading-[1.1]">Convert video, audio and images</h1>
-        <p class="mt-3 max-w-xl text-muted">Pick files, choose an output format, download the result. Large files upload in chunks and resume after interruptions.</p>
-        <div class="mt-8">
-          ${locked ? lockedCard() : dropTarget(true)}
+      <section aria-labelledby="page-title" class="grid gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] lg:grid-rows-[auto_1fr] lg:gap-x-14 lg:gap-y-10 lg:py-8">
+        <div>
+          <h1 id="page-title" class="display-title max-w-[12ch]">Convert video, audio and images</h1>
+          <p class="mt-4 max-w-[42ch] text-muted">Choose your files and an output format. If the upload is interrupted, you can pick up where it stopped.</p>
         </div>
-        <dl class="mt-8 grid gap-px overflow-hidden rounded-card border border-line bg-line sm:grid-cols-3">
+        <div class="flex lg:col-start-2 lg:row-span-2 lg:row-start-1">${locked ? lockedCard() : dropTarget()}</div>
+        <dl class="divide-y divide-line self-end border-y border-line">
           ${MEDIA_TYPES.map(
             (type) => `
-            <div class="bg-surface px-4 py-3.5">
-              <dt class="flex items-center gap-2 text-sm font-medium"><span class="h-1.5 w-1.5 rounded-full ${TYPE_META[type].dot}"></span>${TYPE_META[type].label} to</dt>
-              <dd class="mt-1.5 font-mono text-xs leading-relaxed text-muted">${formats(type).join(' ')}</dd>
+            <div class="grid grid-cols-[4.25rem_1fr] items-baseline gap-3 py-2.5">
+              <dt class="eyebrow">${TYPE_META[type].label}</dt>
+              <dd class="font-mono text-[12px] leading-relaxed text-muted">${formats(type).join('&ensp;')}</dd>
             </div>`
           ).join('')}
         </dl>
@@ -424,9 +423,9 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
 
   function lockedCard() {
     return `
-      <div class="card flex flex-col items-start gap-4 p-6 sm:flex-row sm:items-center">
-        <span class="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-sunken text-muted"><i data-lucide="lock" class="h-5 w-5"></i></span>
-        <div class="min-w-0 flex-1">
+      <div class="flex flex-1 flex-col items-start justify-center gap-4 border-l-2 border-line-strong py-6 pl-6">
+        <i data-lucide="lock" class="h-5 w-5 text-muted"></i>
+        <div>
           <h2 class="font-semibold">Sign in to convert files</h2>
           <p class="mt-0.5 text-sm text-muted">This server only accepts uploads from signed-in accounts.</p>
         </div>
@@ -434,91 +433,62 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
       </div>`;
   }
 
-  function dropTarget(large: boolean) {
-    if (large) {
-      return `
-        <button type="button" class="drop min-h-[260px] gap-4 px-6 py-12" data-browse data-drop data-focus="drop-large">
-          <span class="grid h-14 w-14 place-items-center rounded-2xl bg-ink text-on-ink"><i data-lucide="upload" class="h-6 w-6"></i></span>
-          <span class="block">
-            <span class="block text-lg font-semibold">Drop files here or <span class="text-signal-ink underline decoration-signal/40 underline-offset-4">browse</span></span>
-            <span class="mt-1 block text-sm text-muted">Add as many as you like. You can also paste with <span class="kbd">${modKey}</span> <span class="kbd">V</span></span>
-          </span>
-        </button>`;
-    }
+  function dropTarget() {
     return `
-      <button type="button" class="drop flex-row gap-2 px-4 py-3 text-sm font-medium text-muted" data-browse data-drop data-focus="drop-small">
-        <i data-lucide="plus" class="h-4 w-4"></i>Add files <span class="hidden text-faint sm:inline">or drop them anywhere</span>
+      <button type="button" class="drop min-h-[200px] flex-1 gap-3 px-5 py-10 lg:min-h-[380px]" data-browse data-drop data-focus="drop-large">
+        <span class="grid h-12 w-12 place-items-center rounded-full bg-signal-ink text-canvas"><i data-lucide="arrow-up" class="h-5 w-5"></i></span>
+        <span class="mt-1 text-lg font-semibold">Drop files here or <span class="text-signal-ink underline decoration-signal/40 underline-offset-4">browse</span></span>
+        <span class="hidden items-center gap-1.5 text-[13px] text-muted sm:flex">or paste with <span class="kbd">${modKey}</span><span class="kbd">V</span></span>
       </button>`;
   }
 
   function workspaceView() {
     const summary = summarize(view());
     const types = presentTypes();
-    const step = summary.active > 0 ? 3 : summary.ready > 0 ? 2 : summary.finished > 0 ? 4 : 1;
+    const outputType = types.includes(activeType) ? activeType : types[0];
+    const showOutput = Boolean(outputType);
     return `
-      <ol class="mb-6 flex flex-wrap items-center gap-x-2 gap-y-2 text-sm" aria-label="Progress">
-        ${stepMarker(1, 'Add files', step)}
-        <li aria-hidden="true" class="h-px w-6 bg-line-strong"></li>
-        ${stepMarker(2, 'Choose output', step)}
-        <li aria-hidden="true" class="h-px w-6 bg-line-strong"></li>
-        ${stepMarker(3, 'Convert & download', step)}
-      </ol>
-      <div class="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem] lg:items-start">
-        <section class="card overflow-hidden" aria-labelledby="queue-title">
-          <header class="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-5">
+      <div class="grid gap-8 ${showOutput ? 'lg:grid-cols-[minmax(0,1fr)_21rem] lg:items-start lg:gap-10' : ''}">
+        <section class="min-w-0" aria-labelledby="queue-title">
+          <header class="flex flex-wrap items-center justify-between gap-3 border-b border-line-strong pb-3">
             <div class="flex items-baseline gap-2">
-              <h2 id="queue-title" class="font-semibold">Files</h2>
+              <h1 id="queue-title" class="section-title">Files</h1>
               <span class="num text-sm text-faint">${items.length}</span>
             </div>
             <div class="flex flex-wrap items-center gap-1">
               ${summary.finished > 1 ? `<button type="button" class="btn btn-ghost btn-sm" data-download-all><i data-lucide="download"></i>Download all</button>` : ''}
-              ${summary.finished + summary.failed + summary.canceled + summary.unsupported > 0 ? `<button type="button" class="btn btn-ghost btn-sm" data-clear-finished><i data-lucide="list-checks"></i>Clear finished</button>` : ''}
-              <button type="button" class="btn btn-secondary btn-sm" data-browse data-focus="add-files"><i data-lucide="plus"></i>Add</button>
+              ${summary.finished + summary.failed + summary.canceled + summary.unsupported > 0 ? `<button type="button" class="btn btn-ghost btn-sm" data-clear-finished>Clear finished</button>` : ''}
+              <button type="button" class="btn btn-secondary btn-sm" data-browse data-focus="add-files"><i data-lucide="plus"></i>Add files</button>
             </div>
           </header>
           <div id="queue-progress" aria-live="polite">${progressSummary()}</div>
           ${notices(summary)}
-          <ul id="queue" class="divide-y divide-line" aria-label="Files to convert">
+          <ul id="queue" class="divide-y divide-line border-b border-line" aria-label="Files to convert">
             ${items.map((item) => row(item)).join('')}
           </ul>
-          <div class="border-t border-line p-3">${dropTarget(false)}</div>
         </section>
-        <aside class="card lg:sticky lg:top-6" aria-labelledby="output-title">
-          <header class="flex items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-5">
-            <h2 id="output-title" class="font-semibold">Output</h2>
-            ${types.length && summary.ready === 0 ? `<span class="text-xs text-faint">For the next files you add</span>` : ''}
-          </header>
-          <div class="px-4 py-4 sm:px-5" id="output-panel">
-            ${types.length ? outputPanel({ config, types: types.map((type) => ({ type, count: summary.readyByType[type] || items.filter((item) => item.type === type).length })), active: activeType, state: states[activeType] }) : `<p class="text-sm text-muted">None of the selected files can be converted.</p>`}
+        ${showOutput ? `
+        <aside class="min-w-0 lg:sticky lg:top-6 lg:border-l lg:border-line lg:pl-7" aria-labelledby="output-title">
+          <h2 id="output-title" class="section-title">Output</h2>
+          <div class="mt-4" id="output-panel">
+            ${outputPanel({ config, types: types.map((type) => ({ type, count: summary.readyByType[type] })), active: outputType, state: states[outputType] })}
           </div>
-          <footer class="hidden border-t border-line px-4 py-4 sm:px-5 lg:block">
+          <div class="mt-6 hidden lg:block">
             ${convertButton(summary.ready, 'convert-desktop')}
-          </footer>
-        </aside>
+          </div>
+        </aside>` : ''}
       </div>
-      <div class="fixed inset-x-0 bottom-0 z-30 border-t border-line bg-surface/95 px-4 py-3 backdrop-blur lg:hidden ${summary.ready ? '' : 'hidden'}">
+      ${showOutput ? `<div class="fixed inset-x-0 bottom-0 z-30 border-t border-line bg-canvas px-4 py-3 lg:hidden">
         ${convertButton(summary.ready, 'convert-mobile')}
-      </div>`;
-  }
-
-  function stepMarker(index: number, label: string, current: number) {
-    const done = current > index;
-    const active = current === index;
-    return `
-      <li class="flex items-center gap-2 ${active ? 'text-ink' : done ? 'text-muted' : 'text-faint'}" ${active ? 'aria-current="step"' : ''}>
-        <span class="grid h-6 w-6 place-items-center rounded-full text-xs font-medium ${done ? 'bg-ink text-on-ink' : active ? 'bg-signal text-white' : 'border border-line-strong'}">${done ? '✓' : index}</span>
-        <span class="${active ? 'font-medium' : ''}">${label}</span>
-      </li>`;
+      </div>` : ''}`;
   }
 
   function convertButton(ready: number, focusKey: string) {
-    const hint = `<span class="kbd">${modKey}</span><span class="kbd">↵</span>`;
     return `
-      <button type="button" class="btn btn-primary btn-lg w-full" data-start data-focus="${focusKey}" ${ready ? '' : 'disabled'}>
+      <button type="button" class="btn btn-primary btn-lg w-full" data-start data-focus="${focusKey}" aria-keyshortcuts="${modKey === '⌘' ? 'Meta' : 'Control'}+Enter">
         <i data-lucide="arrow-right-left"></i>
-        ${ready ? `Convert ${ready} file${ready === 1 ? '' : 's'}` : 'Nothing to convert'}
-      </button>
-      <p class="mt-2 hidden items-center justify-center gap-1.5 text-xs text-faint lg:flex">${ready ? `${hint} to start` : 'Add files or retry failed ones'}</p>`;
+        Convert ${ready} file${ready === 1 ? '' : 's'}
+      </button>`;
   }
 
   function progressSummary() {
@@ -528,7 +498,7 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
     if (summary.finished) parts.push(`${summary.finished} done`);
     if (summary.failed) parts.push(`${summary.failed} failed`);
     return `
-      <div class="flex items-center gap-3 border-b border-line bg-sunken/40 px-4 py-2.5 text-[13px] sm:px-5">
+      <div class="flex items-center gap-3 border-b border-line py-3 text-[13px]">
         <span class="text-muted">${parts.join(' · ')}</span>
         <div class="meter flex-1" role="progressbar" aria-label="Overall progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${summary.percent}"><span style="width:${summary.percent}%"></span></div>
         <span class="num text-xs text-muted">${summary.percent}%</span>
@@ -539,7 +509,7 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
     const blocks: string[] = [];
     if (summary.interrupted) {
       blocks.push(`
-        <div class="notice notice-warn m-3 sm:mx-5">
+        <div class="notice notice-warn my-3">
           <i data-lucide="rotate-ccw"></i>
           <div class="flex-1">
             <p class="font-medium">${summary.interrupted} upload${summary.interrupted === 1 ? ' was' : 's were'} interrupted</p>
@@ -553,7 +523,7 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
 
   function row(item: Item) {
     const tabIndex = (focusedId ? item.id === focusedId : item === items[0]) ? 0 : -1;
-    return `<li data-row="${escapeHTML(item.id)}" data-focus="row-${escapeHTML(item.id)}" tabindex="${tabIndex}" class="px-4 py-3.5 outline-none focus-visible:bg-sunken/50 focus-visible:shadow-[inset_3px_0_0_rgb(var(--signal))] sm:px-5" aria-label="${escapeHTML(rowLabel(item))}">${rowInner(item)}</li>`;
+    return `<li data-row="${escapeHTML(item.id)}" data-focus="row-${escapeHTML(item.id)}" tabindex="${tabIndex}" class="px-1 py-3.5 outline-none focus-visible:bg-sunken/50 focus-visible:shadow-[inset_2px_0_0_rgb(var(--signal))] sm:px-2" aria-label="${escapeHTML(rowLabel(item))}">${rowInner(item)}</li>`;
   }
 
   function rowLabel(item: Item) {
@@ -601,26 +571,26 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
     const percent = Math.round(itemPercent({ status: item.status, uploadPercent: p?.uploadPercent, convertPercent: p?.convertPercent }));
     const showMeter = ['uploading', 'paused', 'queued', 'converting', 'waiting'].includes(item.status);
     return `
-      <div class="flex items-start gap-3">
-        <span class="relative grid h-10 w-10 shrink-0 place-items-center rounded-[10px] bg-sunken text-muted">
+      <div class="flex items-start gap-2 sm:gap-3">
+        <span class="mt-0.5 grid h-6 w-6 shrink-0 place-items-center text-muted">
           <i data-lucide="${meta?.fileIcon || 'file-question'}" class="h-[18px] w-[18px]"></i>
-          ${meta ? `<span class="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-surface ${meta.dot}"></span>` : ''}
         </span>
         <div class="min-w-0 flex-1">
           <p class="truncate text-[15px] font-medium" title="${escapeHTML(item.name)}">${escapeHTML(item.name)}</p>
           <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">
             ${statusChip(item)}
-            <span class="num text-xs">${humanBytes(item.size)}${item.status === 'finished' && p?.outputSizeBytes ? ` → ${humanBytes(p.outputSizeBytes)}` : ''}</span>
-            ${target ? `<span class="text-xs text-faint">→ ${escapeHTML(target)}</span>` : ''}
+            <span class="num text-xs">${humanBytes(item.size)}${item.status === 'finished' && p?.outputSizeBytes ? `<span class="text-faint"> → </span>${humanBytes(p.outputSizeBytes)}` : ''}</span>
+            ${target ? `<span class="text-xs text-faint sm:hidden">${targetHTML(target)}</span>` : ''}
             ${item.status === 'finished' && p?.expiresAt ? expiryNote(p.expiresAt) : ''}
           </div>
         </div>
+        ${target ? `<span class="mt-0.5 hidden w-32 shrink-0 items-baseline justify-end gap-1.5 text-xs text-faint sm:flex" aria-hidden="true"><i data-lucide="arrow-right" class="h-3 w-3 self-center"></i>${targetHTML(target)}</span>` : ''}
         <div class="flex shrink-0 items-center gap-0.5">${actions(item)}</div>
       </div>
       ${
         showMeter
           ? `
-        <div class="mt-3 flex items-center gap-3 pl-[52px]">
+        <div class="mt-3 flex items-center gap-3 pl-8 sm:pl-9">
           <div class="meter ${item.status === 'paused' ? 'is-paused' : ''} ${item.status === 'waiting' || (item.status === 'queued' && !p?.convertPercent) || (item.status === 'uploading' && !p?.pausable && !p?.uploadPercent) ? 'is-indeterminate' : ''}" role="progressbar" aria-label="${escapeHTML(item.name)} progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
             <span style="width:${percent}%"></span>
           </div>
@@ -628,8 +598,14 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
         </div>`
           : ''
       }
-      ${item.status === 'error' && p?.message ? `<p class="mt-2 pl-[52px] text-[13px] text-danger">${escapeHTML(errorHint(item))}</p>` : ''}
+      ${item.status === 'error' && p?.message ? `<p class="mt-2 pl-8 text-[13px] text-danger sm:pl-9">${escapeHTML(errorHint(item))}</p>` : ''}
       ${item.status === 'finished' && openPreviews.has(item.id) ? preview(item) : ''}`;
+  }
+
+  /** "MP4 · Balanced" with the format set as a code-like tag. */
+  function targetHTML(summary: string) {
+    const [format, ...rest] = summary.split(' · ');
+    return `<span class="fmt-tag">${escapeHTML(format)}</span>${rest.length ? ` <span>${escapeHTML(rest.join(' · '))}</span>` : ''}`;
   }
 
   function progressDetail(item: Item) {
@@ -664,7 +640,7 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
     if (Number.isNaN(at.getTime())) return '';
     const sameDay = at.toDateString() === new Date().toDateString();
     const label = at.toLocaleString(undefined, sameDay ? { hour: 'numeric', minute: '2-digit' } : { weekday: 'short', hour: 'numeric', minute: '2-digit' });
-    return `<span class="text-xs text-faint" title="${escapeHTML(at.toLocaleString())}">· Kept until ${escapeHTML(label)}</span>`;
+    return `<span class="text-xs text-faint" title="${escapeHTML(at.toLocaleString())}">Kept until ${escapeHTML(label)}</span>`;
   }
 
   function statusChip(item: Item) {
@@ -715,8 +691,8 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
         const url = item.progress?.downloadUrl || '';
         const canPreview = Boolean(previewKind(item));
         return `
-          ${canPreview ? `<button type="button" class="icon-btn ${openPreviews.has(item.id) ? 'bg-sunken text-ink' : ''}" data-preview="${id}" data-focus="preview-${id}" aria-expanded="${openPreviews.has(item.id)}" aria-label="Preview ${name}" title="Preview"><i data-lucide="eye"></i></button>` : ''}
-          <a class="btn btn-primary btn-sm ml-1" href="${escapeHTML(url)}" download data-focus="download-${id}" data-download="${id}" aria-label="Download ${name}"><i data-lucide="download"></i><span class="hidden sm:inline">Download</span></a>
+          ${canPreview ? `<button type="button" class="icon-btn ${openPreviews.has(item.id) ? 'text-signal-ink' : ''}" data-preview="${id}" data-focus="preview-${id}" aria-expanded="${openPreviews.has(item.id)}" aria-label="Preview ${name}" title="Preview"><i data-lucide="eye"></i></button>` : ''}
+          <a class="btn btn-ghost btn-sm text-signal-ink" href="${escapeHTML(url)}" download data-focus="download-${id}" data-download="${id}" aria-label="Download ${name}"><i data-lucide="download"></i><span class="hidden sm:inline">Download</span></a>
           <button type="button" class="icon-btn" data-remove="${id}" data-focus="remove-${id}" aria-label="Remove ${name} from list" title="Remove from list"><i data-lucide="x"></i></button>`;
       }
       case 'error':
@@ -748,9 +724,9 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
       kind === 'audio'
         ? `<audio class="w-full" controls preload="metadata" src="${url}"></audio>`
         : kind === 'video'
-          ? `<video class="max-h-80 w-full rounded-lg bg-black" controls preload="metadata" src="${url}"></video>`
-          : `<img class="max-h-80 w-full rounded-lg object-contain" src="${url}" alt="Converted ${escapeHTML(item.name)}" />`;
-    return `<div class="mt-3 rounded-xl border border-line bg-sunken/50 p-2 sm:ml-[52px]">${body}</div>`;
+          ? `<video class="max-h-80 w-full rounded-md bg-black" controls preload="metadata" src="${url}"></video>`
+          : `<img class="max-h-80 rounded-md object-contain" src="${url}" alt="Converted ${escapeHTML(item.name)}" />`;
+    return `<div class="ml-8 mt-3 sm:ml-9">${body}</div>`;
   }
 
   // --------------------------------------------------------------- events

@@ -50,6 +50,7 @@ test('converts a file, then restores the result after reload', async ({ page }) 
   await page.getByRole('button', { name: 'Convert 1 file' }).first().click();
 
   await expect(row.getByText('Done')).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByRole('heading', { name: 'Output', exact: true })).toHaveCount(0);
   const download = row.getByRole('link', { name: /Download/ });
   await expect(download).toHaveAttribute('href', /\/download\//);
 
@@ -118,7 +119,8 @@ test('flags unsupported files and supports keyboard shortcuts', async ({ page, i
   await page.setInputFiles('#file-input', { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') });
   const row = page.locator('[data-row]').filter({ hasText: 'notes.txt' });
   await expect(row.getByText('Unsupported file type')).toBeVisible();
-  if (!isMobile) await expect(page.getByRole('button', { name: 'Nothing to convert' }).first()).toBeDisabled();
+  await expect(page.getByRole('heading', { name: 'Output', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Convert \d+ file/ })).toHaveCount(0);
 
   if (!isMobile) {
     await page.keyboard.press('?');

@@ -78,7 +78,7 @@ export async function renderUsers(state: UserState, current: SessionUser['user']
               <span class="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-sunken text-xs font-semibold uppercase text-muted">${escapeHTML(u.email.slice(0, 1))}</span>
               <div class="min-w-0">
                 <p class="truncate font-medium">${escapeHTML(u.email)}${current?.id === u.id ? ' <span class="chip ml-1">You</span>' : ''}</p>
-                <p class="num truncate text-xs text-faint">${escapeHTML(u.id)}</p>
+                <p class="truncate font-mono text-xs text-faint">${escapeHTML(u.id)}</p>
               </div>
             </div>`
         },

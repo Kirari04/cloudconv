@@ -19,9 +19,9 @@ function shell(title: string, description: string, body: string) {
       </header>
       <main id="main" class="flex flex-1 items-start justify-center px-4 pb-16 pt-6 sm:items-center sm:pt-0">
         <div class="w-full max-w-[400px]">
-          <h1 class="text-2xl font-semibold tracking-tight">${escapeHTML(title)}</h1>
+          <h1 class="section-title">${escapeHTML(title)}</h1>
           <p class="mt-1.5 text-sm text-muted">${description}</p>
-          <div class="card mt-6 p-5 sm:p-6">${body}</div>
+          <div class="mt-6 border-t border-line pt-6">${body}</div>
         </div>
       </main>
     </div>`;

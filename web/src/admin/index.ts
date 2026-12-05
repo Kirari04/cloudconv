@@ -5,7 +5,7 @@ import { activateIcons } from '../ui/icons';
 import { isModalOpen } from '../ui/modal';
 import { brand } from '../ui/shell';
 import { toast } from '../ui/toast';
-import { listEvents, listJobs, queryWith, summary, type EventRecord, type JobRecord } from './api';
+import { listEvents, listJobs, listUploads, queryWith, summary, type EventRecord, type JobRecord } from './api';
 import { copyID, copyText, errorState, formatDateTime, loadingState, meter, pageHeader, readForm, statusBadge } from './components';
 import { applyEventFilters, bindEvents, defaultEventState, renderEvents } from './events';
 import { applyJobFilters, bindJobs, defaultJobState, renderJobs } from './jobs';
@@ -305,50 +305,55 @@ function updateNav(root: HTMLElement) {
 }
 
 async function renderOverview() {
-  const [summaryData, recentJobs, recentEvents] = await Promise.all([
+  const [summaryData, recentJobs, recentEvents, recentUploads] = await Promise.all([
     summary(),
-    listJobs(queryWith({ limit: 6 })),
-    listEvents(queryWith({ limit: 8 }))
+    listJobs(queryWith({ limit: 8 })),
+    listEvents(queryWith({ limit: 8 })),
+    // Only used to put file names next to recent jobs; the overview still renders without it.
+    listUploads(queryWith({ limit: 50 })).catch(() => ({ uploads: [] }))
   ]);
+  const names = new Map(recentUploads.uploads.map((upload) => [upload.id, upload.originalFilename]));
   const data = summaryData as Record<string, unknown>;
   const disk = (data.disk || {}) as Record<string, number>;
   const n = (key: string) => Number(data[key] || 0);
-  const tile = (label: string, value: string, tab: AdminTab, filter: Record<string, unknown>, tone = '', icon = '') => `
-    <button type="button" class="card group flex flex-col items-start gap-1 p-4 text-left transition-colors hover:border-line-strong" data-goto="${tab}" data-goto-filter='${escapeHTML(JSON.stringify(filter))}'>
-      <span class="flex w-full items-center justify-between text-[13px] text-muted">${label}${icon ? `<i data-lucide="${icon}" class="h-4 w-4 ${tone || 'text-faint'}"></i>` : ''}</span>
-      <span class="num text-[28px] font-medium leading-tight tracking-tight ${tone}">${value}</span>
+  const metric = (label: string, value: string, tab: AdminTab, filter: Record<string, unknown>, tone = '') => `
+    <button type="button" class="group flex min-w-0 flex-col items-start gap-1.5 py-4 pr-3 text-left" data-goto="${tab}" data-goto-filter='${escapeHTML(JSON.stringify(filter))}'>
+      <span class="eyebrow group-hover:text-ink">${label}</span>
+      <span class="section-title num text-[34px] ${tone}">${value}</span>
     </button>`;
   const diskEntries = Object.entries(disk);
   const diskTotal = diskEntries.reduce((sum, [, bytes]) => sum + Number(bytes || 0), 0);
 
   return `
-    ${pageHeader('Overview', 'Queue health, storage and recent activity.', liveControl())}
-    <section class="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6" aria-label="Queue status">
-      ${tile('Converting', String(n('convertingJobs')), 'jobs', { status: 'converting' }, n('convertingJobs') ? 'text-signal-ink' : '', 'cpu')}
-      ${tile('Queued', String(n('queuedJobs')), 'jobs', { status: 'queued' }, n('queuedJobs') ? 'text-warn' : '', 'clock')}
-      ${tile('Uploading', String(n('activeUploads')), 'uploads', { activeOnly: true, status: '' }, '', 'upload')}
-      ${tile('Failed', String(n('errorJobs')), 'jobs', { status: 'error' }, n('errorJobs') ? 'text-danger' : '', 'triangle-alert')}
-      ${tile('Finished', String(n('finishedJobs')), 'jobs', { status: 'finished' }, '', 'circle-check')}
-      ${tile('Output total', humanBytes(n('bytesProcessed')), 'jobs', { status: 'finished' }, '', 'hard-drive')}
+    ${pageHeader('Overview', '', liveControl())}
+    <section class="grid grid-cols-3 gap-x-4 border-y border-line-strong sm:grid-cols-6" aria-label="Queue status">
+      ${metric('Converting', String(n('convertingJobs')), 'jobs', { status: 'converting' }, n('convertingJobs') ? 'text-signal-ink' : '')}
+      ${metric('Queued', String(n('queuedJobs')), 'jobs', { status: 'queued' }, n('queuedJobs') ? 'text-warn' : '')}
+      ${metric('Uploading', String(n('activeUploads')), 'uploads', { activeOnly: true, status: '' })}
+      ${metric('Failed', String(n('errorJobs')), 'jobs', { status: 'error' }, n('errorJobs') ? 'text-danger' : '')}
+      ${metric('Finished', String(n('finishedJobs')), 'jobs', { status: 'finished' })}
+      ${metric('Output total', humanBytes(n('bytesProcessed')), 'jobs', { status: 'finished' })}
     </section>
 
-    <div class="mt-6 grid gap-6 xl:grid-cols-[minmax(0,1fr)_22rem]">
-      <section class="card overflow-hidden" aria-labelledby="recent-jobs">
-        <header class="flex items-center justify-between border-b border-line px-4 py-3">
-          <h2 id="recent-jobs" class="font-semibold">Recent jobs</h2>
-          <a href="#jobs" class="btn btn-ghost btn-sm" data-tab="jobs">All jobs<i data-lucide="chevron-right"></i></a>
+    <div class="mt-10 grid items-start gap-10 xl:grid-cols-[minmax(0,1fr)_20rem] xl:gap-14">
+      <section class="min-w-0" aria-labelledby="recent-jobs">
+        <header class="flex h-10 items-center justify-between border-b border-line-strong">
+          <h2 id="recent-jobs" class="eyebrow text-ink">Recent jobs</h2>
+          <a href="#jobs" class="btn btn-ghost btn-sm -mr-3" data-tab="jobs">All jobs<i data-lucide="chevron-right"></i></a>
         </header>
         ${
           recentJobs.jobs.length === 0
-            ? `<p class="px-4 py-10 text-center text-sm text-muted">No conversions yet.</p>`
-            : `<ul class="divide-y divide-line">${recentJobs.jobs.map(jobLine).join('')}</ul>`
+            ? `<p class="border-b border-line py-4 text-sm text-muted">No conversions yet.</p>`
+            : `<ul class="divide-y divide-line border-b border-line">${recentJobs.jobs.map((job) => jobLine(job, names.get(job.uploadId))).join('')}</ul>`
         }
       </section>
 
-      <div class="space-y-6">
-        <section class="card p-4" aria-labelledby="storage-title">
-          <h2 id="storage-title" class="font-semibold">Storage</h2>
-          <p class="mt-0.5 text-[13px] text-muted"><span class="num">${humanBytes(diskTotal)}</span> on disk</p>
+      <div class="min-w-0 space-y-8">
+        <section aria-labelledby="storage-title">
+          <header class="flex h-10 items-center justify-between border-b border-line-strong">
+            <h2 id="storage-title" class="eyebrow text-ink">Storage</h2>
+            <span class="num text-[13px] text-muted">${humanBytes(diskTotal)} on disk</span>
+          </header>
           <div class="mt-4 space-y-3">
             ${
               diskEntries.length
@@ -357,7 +362,7 @@ async function renderOverview() {
                       ([path, bytes]) => `
               <div>
                 <div class="flex items-baseline justify-between gap-3 text-[13px]">
-                  <span class="truncate font-mono text-xs text-muted" title="${escapeHTML(path)}">${escapeHTML(path)}</span>
+                  <span class="truncate capitalize text-muted" title="${escapeHTML(path)}">${escapeHTML(storageLabel(path))}</span>
                   <span class="num shrink-0">${humanBytes(Number(bytes || 0))}</span>
                 </div>
                 <div class="meter mt-1.5"><span style="width:${diskTotal ? Math.max(2, (Number(bytes || 0) / diskTotal) * 100) : 0}%"></span></div>
@@ -369,14 +374,14 @@ async function renderOverview() {
           </div>
         </section>
 
-        <section class="card overflow-hidden" aria-labelledby="recent-events">
-          <header class="flex items-center justify-between border-b border-line px-4 py-3">
-            <h2 id="recent-events" class="font-semibold">Activity</h2>
-            <a href="#events" class="btn btn-ghost btn-sm" data-tab="events">All events<i data-lucide="chevron-right"></i></a>
+        <section aria-labelledby="recent-events">
+          <header class="flex h-10 items-center justify-between border-b border-line-strong">
+            <h2 id="recent-events" class="eyebrow text-ink">Activity</h2>
+            <a href="#events" class="btn btn-ghost btn-sm -mr-3" data-tab="events">All events<i data-lucide="chevron-right"></i></a>
           </header>
           ${
             recentEvents.events.length === 0
-              ? `<p class="px-4 py-10 text-center text-sm text-muted">Nothing recorded yet.</p>`
+              ? `<p class="py-4 text-sm text-muted">Nothing recorded yet.</p>`
               : `<ol class="divide-y divide-line">${recentEvents.events.map(eventLine).join('')}</ol>`
           }
         </section>
@@ -384,29 +389,42 @@ async function renderOverview() {
     </div>`;
 }
 
-function jobLine(job: JobRecord) {
+function jobLine(job: JobRecord, filename?: string) {
+  const tail =
+    job.status === 'converting'
+      ? meter(job.progressPercentage)
+      : job.error
+        ? `<span class="max-w-[14rem] truncate text-xs text-danger" title="${escapeHTML(job.error)}">${escapeHTML(job.error)}</span>`
+        : job.outputSizeBytes
+          ? `<span class="num text-xs text-muted">${humanBytes(job.outputSizeBytes)}</span>`
+          : '';
   return `
-    <li class="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3">
-      <div class="flex min-w-0 flex-1 items-center gap-3">
-        ${statusBadge(job.status)}
-        <span class="font-mono text-xs uppercase text-muted">${escapeHTML(job.targetFormat)} · ${escapeHTML(job.preset)}</span>
-        ${copyID(job.id)}
+    <li class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 py-2.5 sm:grid-cols-[5.5rem_minmax(0,1fr)_auto_auto_4.5rem]">
+      <span class="order-3 sm:order-none">${statusBadge(job.status)}</span>
+      <div class="order-1 flex min-w-0 items-baseline gap-2 sm:order-none">
+        <span class="truncate text-sm" title="${escapeHTML(filename || job.uploadId)}">${escapeHTML(filename || job.uploadId.slice(0, 8))}</span>
+        <span class="shrink-0 text-faint">→</span>
+        <span class="fmt-tag shrink-0">${escapeHTML(job.targetFormat)}</span>
+        <span class="hidden shrink-0 text-xs capitalize text-faint md:inline">${escapeHTML(job.preset)}</span>
       </div>
-      <div class="flex items-center gap-4">
-        ${job.status === 'converting' ? meter(job.progressPercentage) : job.error ? `<span class="max-w-[14rem] truncate text-xs text-danger" title="${escapeHTML(job.error)}">${escapeHTML(job.error)}</span>` : ''}
-        <span class="text-xs">${formatDateTime(job.createdAt)}</span>
-      </div>
+      <span class="order-4 hidden sm:order-none sm:block">${tail}</span>
+      <span class="order-5 hidden sm:order-none sm:block">${copyID(job.id)}</span>
+      <span class="order-2 text-right text-xs sm:order-none">${formatDateTime(job.createdAt)}</span>
     </li>`;
 }
 
 function eventLine(event: EventRecord) {
   const tone = event.level === 'error' ? 'bg-danger' : event.level === 'warn' ? 'bg-warn' : 'bg-line-strong';
   return `
-    <li class="flex gap-3 px-4 py-2.5">
-      <span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full ${tone}" aria-label="${escapeHTML(event.level)}"></span>
-      <div class="min-w-0 flex-1">
-        <p class="text-[13px] leading-snug">${escapeHTML(event.message)}</p>
-        <p class="mt-0.5 flex gap-2 text-xs text-faint"><span class="font-mono">${escapeHTML(event.kind)}</span>${formatDateTime(event.createdAt)}</p>
-      </div>
+    <li class="flex items-baseline gap-2.5 py-2">
+      <span class="h-1.5 w-1.5 shrink-0 translate-y-[-1px] rounded-full ${tone}" aria-label="${escapeHTML(event.level)}"></span>
+      <p class="min-w-0 flex-1 truncate text-[13px]" title="${escapeHTML(event.kind)}">${escapeHTML(event.message)}</p>
+      <span class="shrink-0 text-xs">${formatDateTime(event.createdAt)}</span>
     </li>`;
+}
+
+/** Storage keys arrive as directory paths; the last segment is the readable part. */
+function storageLabel(path: string) {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || path;
 }
