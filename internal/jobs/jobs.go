@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,6 +33,8 @@ type Service struct {
 	cancelers map[string]context.CancelFunc
 	done      chan struct{}
 }
+
+const vorbisBitrateFailure = "unsupported Vorbis bitrate"
 
 func New(cfg config.Config, s *store.Store) *Service {
 	return &Service{
@@ -117,6 +120,12 @@ func (s *Service) Create(ctx context.Context, upload *store.Upload, targetFormat
 	opts, err := media.ResolveEffectiveCodecs(ctx, targetFormat, opts)
 	if err != nil {
 		return nil, "", err
+	}
+	if opts.EffectiveVideoEncoder == "libsvtav1" {
+		opts.EffectiveVideoEncoder, err = svtEncoderForSource(ctx, *upload.SourcePath, targetFormat, opts)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	maxQueue, err := s.store.SettingInt64(ctx, "max_queue_depth")
 	if err != nil {
@@ -275,6 +284,9 @@ func (s *Service) JobResponse(ctx context.Context, job *store.Job, token string)
 	}
 	if job.Status == "error" {
 		out["error"] = "Conversion failed."
+		if job.ErrorMessage != nil && strings.HasPrefix(*job.ErrorMessage, vorbisBitrateFailure+":") {
+			out["error"] = "Vorbis could not use this bitrate for your audio. Try Auto or a different bitrate."
+		}
 	}
 	if job.Status == "finished" {
 		if job.OutputPath != nil {
@@ -376,10 +388,14 @@ func (s *Service) convert(parent context.Context, job *store.Job) {
 	monitorProgress(ctx, progress, s.store, job.ID, totalDuration)
 	if err := cmd.Wait(); err != nil {
 		message := "conversion failed"
+		details := strings.TrimSpace(capped.String())
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			message = "conversion timed out"
+		} else if opts.AudioBitrate != 0 && (job.TargetFormat == "ogg" || opts.EffectiveAudioEncoder == "libvorbis") &&
+			strings.Contains(details, "[libvorbis") && strings.Contains(details, "encoder setup failed") {
+			message = vorbisBitrateFailure
 		}
-		if details := strings.TrimSpace(capped.String()); details != "" {
+		if details != "" {
 			message += ": " + truncate(details, 1200)
 		}
 		fail(message)
@@ -424,6 +440,13 @@ func buildFFmpegCommand(ctx context.Context, job *store.Job, opts media.Options,
 			if opts.MaxHeight != 0 {
 				vf = append(vf, fmt.Sprintf("scale=-2:'max(2,trunc(min(ih,%d)/2)*2)'", opts.MaxHeight))
 			}
+			if videoCodec.ID == "vp9" {
+				// Newer FFmpeg builds can negotiate experimental gbrap for GIF input,
+				// which libvpx rejects. Keep its nonexperimental formats, including alpha and high bit depths.
+				vf = append(vf, "format=pix_fmts=yuv420p|yuva420p|yuv422p|yuv440p|yuv444p|gbrp"+
+					"|yuv420p10le|yuv422p10le|yuv440p10le|yuv444p10le|gbrp10le"+
+					"|yuv420p12le|yuv422p12le|yuv440p12le|yuv444p12le|gbrp12le")
+			}
 			if len(vf) > 0 {
 				args = append(args, "-vf", strings.Join(vf, ","))
 			}
@@ -433,7 +456,7 @@ func buildFFmpegCommand(ctx context.Context, job *store.Job, opts media.Options,
 			if opts.VideoBitrate != 0 && videoCodec.ID != "av1" {
 				args = append(args, "-b:v", fmt.Sprintf("%dk", opts.VideoBitrate))
 			}
-			args = appendAudioCodecArgs(args, format, audioCodec)
+			args = appendAudioCodecArgs(args, audioCodec)
 			if opts.AudioBitrate != 0 && audioCodec.SupportsBitrate {
 				args = append(args, "-b:a", fmt.Sprintf("%dk", opts.AudioBitrate))
 			}
@@ -583,11 +606,47 @@ func av1PresetValue(preset, small, balanced, high string) string {
 	}
 }
 
-func appendAudioCodecArgs(args []string, _ string, codec media.CodecChoice) []string {
+func appendAudioCodecArgs(args []string, codec media.CodecChoice) []string {
 	if codec.ID == "" {
 		return args
 	}
-	return append(args, "-c:a", codec.Encoder)
+	args = append(args, "-c:a", codec.Encoder)
+	if codec.ID == "opus" {
+		// libopus rejects layouts such as 5.1(side). Let FFmpeg remap them
+		// to an Opus speaker layout before encoding.
+		args = append(args, "-af", "aformat=channel_layouts=mono|stereo|3.0|quad|5.0|5.1|6.1|7.1")
+	}
+	return args
+}
+
+func svtEncoderForSource(ctx context.Context, path, format string, opts media.Options) (string, error) {
+	info, err := media.Probe(ctx, path)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil || !info.HasVideo {
+		// The worker will report an unreadable input as a conversion failure.
+		return opts.EffectiveVideoEncoder, nil
+	}
+	width, height := info.VideoWidth, info.VideoHeight
+	if opts.MaxHeight != 0 {
+		height = max(2, min(height, opts.MaxHeight)/2*2)
+		// The scale filter rounds its proportional width to an even number.
+		width = int(math.Round(float64(width)*float64(height)/(2*float64(info.VideoHeight)))) * 2
+	}
+	const minSVTDimension = 64
+	if width >= minSVTDimension && height >= minSVTDimension {
+		return opts.EffectiveVideoEncoder, nil
+	}
+	encoders, err := media.AvailableEncoders(ctx)
+	if err != nil {
+		return "", err
+	}
+	delete(encoders, "libsvtav1")
+	if alternate, ok := media.ResolveCodecEncoder(media.ResolveVideoCodec(format, opts), encoders); ok {
+		return alternate, nil
+	}
+	return "", errors.New("AV1 output below 64 pixels in either dimension requires another AV1 encoder. Choose a different video codec")
 }
 
 func getFileDuration(ctx context.Context, source *os.File) float64 {

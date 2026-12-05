@@ -75,6 +75,8 @@ type ProbeInfo struct {
 	HasVideo     bool   `json:"hasVideo"`
 	HasAudio     bool   `json:"hasAudio"`
 	Duration     string `json:"duration,omitempty"`
+	VideoWidth   int    `json:"-"`
+	VideoHeight  int    `json:"-"`
 }
 
 // InputDescriptor lets FFmpeg inspect a seekable input without using its filename as a format hint.
@@ -444,7 +446,10 @@ func Probe(ctx context.Context, path string) (ProbeInfo, error) {
 	for _, stream := range payload.Streams {
 		switch stream.CodecType {
 		case "video":
-			info.HasVideo = info.HasVideo || (stream.Disposition.AttachedPicture == 0 && stream.Width > 0 && stream.Height > 0)
+			if !info.HasVideo && stream.Disposition.AttachedPicture == 0 && stream.Width > 0 && stream.Height > 0 {
+				info.HasVideo = true
+				info.VideoWidth, info.VideoHeight = stream.Width, stream.Height
+			}
 		case "audio":
 			info.HasAudio = info.HasAudio || stream.Channels > 0
 		}
