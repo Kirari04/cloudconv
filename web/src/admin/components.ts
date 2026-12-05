@@ -1,156 +1,196 @@
 import { humanBytes } from '../catalog';
+import { escapeHTML, relativeTime } from '../ui/dom';
+
+export { escapeHTML } from '../ui/dom';
+export { toast } from '../ui/toast';
+import { closeModal } from '../ui/modal';
+
+export { closeModal, openModal, fieldBlock } from '../ui/modal';
 
 export type TableColumn<T> = {
   label: string;
   render: (row: T) => string;
   className?: string;
+  /** Shown as the card title on small screens. */
+  primary?: boolean;
+  actions?: boolean;
 };
 
-export type Tab = {
-  id: string;
-  label: string;
+export type EmptyState = {
+  icon?: string;
+  title: string;
+  text?: string;
+  /** When filters are active, offer a reset button. */
+  filtered?: boolean;
 };
 
-export function adminLayout(content: string) {
+export function pageHeader(title: string, description: string, actions = '') {
   return `
-    <main class="shell mx-auto flex w-full max-w-7xl flex-col gap-8 px-6 py-10">
-      <header class="flex flex-wrap items-center justify-between gap-6">
-        <div class="flex items-center gap-3">
-          <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-900 text-white shadow-lg shadow-slate-200">
-            <i data-lucide="layers" class="h-6 w-6"></i>
-          </div>
-          <div>
-            <a href="/" class="text-xl font-black tracking-tight text-slate-900">CloudConv</a>
-            <p class="text-[10px] font-bold uppercase tracking-widest text-slate-400">Admin Control Center</p>
-          </div>
-        </div>
-        <nav class="flex items-center gap-3">
-          <a class="btn btn-secondary h-10" href="/">
-            <i data-lucide="arrow-left" class="h-4 w-4 text-slate-400"></i>
-            Back to Converter
-          </a>
-        </nav>
-      </header>
-      
-      ${content}
-      
-      <div id="admin-modal-root"></div>
-      <div id="admin-toast-root" class="fixed bottom-6 right-6 z-50 flex max-w-sm flex-col gap-3"></div>
-    </main>
-  `;
+    <header class="mb-6 flex flex-wrap items-end justify-between gap-4">
+      <div class="min-w-0">
+        <h1 class="text-2xl font-semibold tracking-tight">${escapeHTML(title)}</h1>
+        ${description ? `<p class="mt-1 text-sm text-muted">${escapeHTML(description)}</p>` : ''}
+      </div>
+      ${actions ? `<div class="flex flex-wrap items-center gap-2">${actions}</div>` : ''}
+    </header>`;
 }
 
-export function renderTabs(tabs: Tab[], active: string) {
+export function renderTable<T>(columns: TableColumn<T>[], rows: T[], empty: EmptyState | string = 'No records found.') {
+  if (rows.length === 0) return `<div class="card">${emptyState(typeof empty === 'string' ? { title: empty } : empty)}</div>`;
   return `
-    <nav class="flex gap-2 border-b border-slate-200 mb-6" aria-label="Admin sections">
-      ${tabs.map((tab) => `
-        <button class="px-4 py-3 text-sm font-bold transition-all border-b-2 whitespace-nowrap ${tab.id === active ? 'border-brand-600 text-brand-600' : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'}" type="button" data-tab="${tab.id}">
-          ${escapeHTML(tab.label)}
-        </button>
-      `).join('')}
-    </nav>
-  `;
-}
-
-export function renderTable<T>(columns: TableColumn<T>[], rows: T[], empty = 'No records found.') {
-  const body = rows.length > 0
-    ? rows.map((row) => `
-      <tr class="group hover:bg-slate-50/50 transition-colors border-b border-slate-100 last:border-0">
-        ${columns.map((column) => `<td class="px-4 py-4 ${column.className || ''}">${column.render(row)}</td>`).join('')}
-      </tr>
-    `).join('')
-    : `<tr><td class="px-4 py-12 text-center text-slate-400 font-medium" colspan="${columns.length}">
-        <div class="flex flex-col items-center gap-2">
-          <i data-lucide="search-x" class="h-8 w-8 text-slate-200"></i>
-          ${escapeHTML(empty)}
-        </div>
-      </td></tr>`;
-      
-  return `
-    <div class="panel overflow-hidden rounded-2xl">
-      <div class="overflow-x-auto">
-        <table class="w-full min-w-[56rem] text-left text-sm">
-          <thead class="bg-slate-50/80 border-b border-slate-100">
-            <tr>${columns.map((column) => `<th class="px-4 py-4 text-[11px] font-bold uppercase tracking-wider text-slate-500 ${column.className || ''}">${escapeHTML(column.label)}</th>`).join('')}</tr>
-          </thead>
-          <tbody class="divide-y divide-slate-100">${body}</tbody>
+    <div class="card overflow-hidden">
+      <div class="md:overflow-x-auto">
+        <table class="table">
+          <thead><tr>${columns.map((column) => `<th scope="col" class="${column.className || ''}">${column.actions ? `<span class="sr-only">${escapeHTML(column.label)}</span>` : escapeHTML(column.label)}</th>`).join('')}</tr></thead>
+          <tbody>
+            ${rows
+              .map(
+                (row) => `
+              <tr>
+                ${columns
+                  .map((column) => {
+                    const cls = [column.className || '', column.primary ? 'td-primary' : '', column.actions ? 'td-actions' : ''].join(' ').trim();
+                    return `<td class="${cls}" ${column.primary || column.actions ? '' : `data-label="${escapeHTML(column.label)}"`}>${column.render(row)}</td>`;
+                  })
+                  .join('')}
+              </tr>`
+              )
+              .join('')}
+          </tbody>
         </table>
       </div>
+    </div>`;
+}
+
+export function emptyState({ icon = 'inbox', title, text = '', filtered = false }: EmptyState) {
+  return `
+    <div class="flex flex-col items-center px-6 py-14 text-center">
+      <span class="grid h-11 w-11 place-items-center rounded-xl bg-sunken text-faint"><i data-lucide="${icon}" class="h-5 w-5"></i></span>
+      <p class="mt-3 font-medium">${escapeHTML(title)}</p>
+      ${text ? `<p class="mt-1 max-w-sm text-sm text-muted">${escapeHTML(text)}</p>` : ''}
+      ${filtered ? `<button type="button" class="btn btn-secondary btn-sm mt-4" data-clear-filters><i data-lucide="filter-x"></i>Clear filters</button>` : ''}
+    </div>`;
+}
+
+export function errorState(message: string) {
+  return `
+    <div class="card flex flex-col items-center px-6 py-14 text-center">
+      <span class="grid h-11 w-11 place-items-center rounded-xl bg-danger-soft text-danger"><i data-lucide="triangle-alert" class="h-5 w-5"></i></span>
+      <p class="mt-3 font-medium">Could not load this page</p>
+      <p class="mt-1 max-w-sm text-sm text-muted">${escapeHTML(message)}</p>
+      <button type="button" class="btn btn-secondary btn-sm mt-4" data-reload><i data-lucide="rotate-cw"></i>Try again</button>
+    </div>`;
+}
+
+export function loadingState() {
+  return `
+    <div aria-hidden="true">
+      <div class="skeleton mb-2 h-7 w-48"></div>
+      <div class="skeleton mb-8 h-4 w-80 max-w-full"></div>
+      <div class="card space-y-3 p-5">
+        ${Array.from({ length: 5 }, () => '<div class="skeleton h-9"></div>').join('')}
+      </div>
     </div>
-  `;
+    <span class="sr-only" role="status">Loading</span>`;
 }
 
-export function metric(label: string, value: string, href?: string) {
-  const inner = `
-    <div class="text-[11px] font-bold uppercase tracking-widest text-slate-400 mb-2">${escapeHTML(label)}</div>
-    <div class="text-3xl font-black text-slate-900 tracking-tight">${escapeHTML(value)}</div>
-  `;
-  if (href) {
-    return `<a class="panel group relative block rounded-2xl p-6 transition-all hover:border-slate-300 hover:shadow-lg" href="${href}">${inner}</a>`;
-  }
-  return `<div class="panel rounded-2xl p-6">${inner}</div>`;
-}
-
-export function filterBar(content: string) {
-  return `<div class="panel grid gap-4 rounded-2xl p-6 md:grid-cols-4 border-slate-200/60 shadow-sm mb-6">${content}</div>`;
-}
-
-export function field(label: string, inner: string) {
+/** A filter toolbar. Selects/checkboxes apply on change; text inputs on Enter. */
+export function filterBar(name: string, content: string, activeCount: number) {
   return `
-    <label class="space-y-1.5">
-      <span class="text-[11px] font-bold uppercase tracking-wider text-slate-500">${escapeHTML(label)}</span>
+    <form class="mb-4 flex flex-wrap items-end gap-2" data-filters="${name}" role="search">
+      ${content}
+      <button class="btn btn-secondary" type="submit"><i data-lucide="search"></i><span class="sr-only sm:not-sr-only">Search</span></button>
+      ${activeCount ? `<button class="btn btn-ghost" type="button" data-clear-filters><i data-lucide="filter-x"></i>Clear${activeCount > 1 ? ` (${activeCount})` : ''}</button>` : ''}
+    </form>`;
+}
+
+export function searchInput(name: string, value: string, placeholder: string, label: string) {
+  return `
+    <label class="relative min-w-[12rem] flex-[2_1_14rem]">
+      <span class="sr-only">${escapeHTML(label)}</span>
+      <i data-lucide="search" class="pointer-events-none absolute left-3 top-3 h-4 w-4 text-faint"></i>
+      <input class="field pl-9" type="search" name="${escapeHTML(name)}" value="${escapeHTML(value)}" placeholder="${escapeHTML(placeholder)}" />
+    </label>`;
+}
+
+export function field(label: string, inner: string, grow = '1 1 9rem') {
+  return `
+    <label class="block" style="flex:${grow}">
+      <span class="label">${escapeHTML(label)}</span>
       ${inner}
-    </label>
-  `;
+    </label>`;
 }
 
-export function textInput(name: string, value = '', placeholder = '') {
-  return `<input class="field" name="${escapeHTML(name)}" value="${escapeHTML(value)}" placeholder="${escapeHTML(placeholder)}" />`;
+export function textInput(name: string, value = '', placeholder = '', attrs = '') {
+  return `<input class="field" name="${escapeHTML(name)}" value="${escapeHTML(value)}" placeholder="${escapeHTML(placeholder)}" ${attrs} />`;
 }
 
-export function selectInput(name: string, value: string, options: Array<[string, string]>) {
+export function selectInput(name: string, value: string, options: Array<[string, string]>, attrs = '') {
   return `
-    <select class="field" name="${escapeHTML(name)}">
+    <select class="field" name="${escapeHTML(name)}" ${attrs}>
       ${options.map(([id, label]) => `<option value="${escapeHTML(id)}" ${id === value ? 'selected' : ''}>${escapeHTML(label)}</option>`).join('')}
-    </select>
-  `;
+    </select>`;
 }
 
-export function checkboxInput(name: string, checked: boolean, label: string) {
+export function compactSelect(name: string, value: string, label: string, options: Array<[string, string]>) {
   return `
-    <label class="flex items-center gap-2.5 cursor-pointer mt-7 h-10">
-      <input type="checkbox" class="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500/20" name="${escapeHTML(name)}" ${checked ? 'checked' : ''} />
-      <span class="text-sm font-bold text-slate-700">${escapeHTML(label)}</span>
-    </label>
-  `;
+    <label class="block flex-[1_1_9rem]">
+      <span class="sr-only">${escapeHTML(label)}</span>
+      ${selectInput(name, value, options, `aria-label="${escapeHTML(label)}"`)}
+    </label>`;
 }
+
+export function toggleInput(name: string, checked: boolean, label: string) {
+  return `
+    <label class="flex h-10 cursor-pointer items-center gap-2 rounded-[10px] border border-line bg-surface px-3 text-sm text-muted hover:border-line-strong">
+      <input type="checkbox" class="checkbox" name="${escapeHTML(name)}" ${checked ? 'checked' : ''} />
+      ${escapeHTML(label)}
+    </label>`;
+}
+
+/** Back-compat alias for older call sites. */
+export const checkboxInput = toggleInput;
 
 export function pagination(total: number, limit: number, offset: number) {
+  if (total <= limit && offset === 0) {
+    return total ? `<p class="px-1 py-3 text-xs text-faint"><span class="num">${total}</span> ${total === 1 ? 'record' : 'records'}</p>` : '';
+  }
   const from = total === 0 ? 0 : offset + 1;
   const to = Math.min(offset + limit, total);
   return `
-    <div class="flex flex-wrap items-center justify-between gap-4 px-2 py-4 text-xs font-bold uppercase tracking-wider text-slate-400">
-      <span>Showing ${from} - ${to} of ${total}</span>
-      <div class="flex gap-2">
-        <button class="btn btn-secondary h-9 px-4" type="button" data-page="prev" ${offset <= 0 ? 'disabled' : ''}>
-          <i data-lucide="chevron-left" class="h-4 w-4"></i> Prev
-        </button>
-        <button class="btn btn-secondary h-9 px-4" type="button" data-page="next" ${offset + limit >= total ? 'disabled' : ''}>
-          Next <i data-lucide="chevron-right" class="h-4 w-4"></i>
-        </button>
+    <nav class="flex flex-wrap items-center justify-between gap-3 px-1 py-3 text-xs text-faint" aria-label="Pagination">
+      <span><span class="num">${from}–${to}</span> of <span class="num">${total}</span></span>
+      <div class="flex gap-1.5">
+        <button class="btn btn-secondary btn-sm" type="button" data-page="prev" ${offset <= 0 ? 'disabled' : ''}><i data-lucide="chevron-left"></i>Previous</button>
+        <button class="btn btn-secondary btn-sm" type="button" data-page="next" ${offset + limit >= total ? 'disabled' : ''}>Next<i data-lucide="chevron-right"></i></button>
       </div>
-    </div>
-  `;
+    </nav>`;
 }
 
+const STATUS_TONE: Record<string, string> = {
+  finished: 'chip-ok',
+  complete: 'chip-ok',
+  converting: 'chip-signal chip-dot',
+  uploading: 'chip-signal chip-dot',
+  assembling: 'chip-signal chip-dot',
+  queued: 'chip-warn',
+  error: 'chip-danger',
+  canceled: '',
+  removed: ''
+};
+
 export function statusBadge(status: string) {
-  let tone = 'bg-slate-100 text-slate-700 border-slate-200';
-  if (['finished', 'complete'].includes(status)) tone = 'badge-success';
-  if (['converting', 'assembling', 'uploading', 'queued'].includes(status)) tone = 'badge-brand';
-  if (status === 'error') tone = 'bg-red-50 text-red-700 border-red-100';
-  if (status === 'canceled') tone = 'bg-slate-100 text-slate-600 border-slate-200';
-  
-  return `<span class="badge ${tone} uppercase tracking-tighter text-[10px]">${escapeHTML(status || 'unknown')}</span>`;
+  const tone = STATUS_TONE[status] ?? '';
+  return `<span class="chip ${tone}">${escapeHTML(status || 'unknown')}</span>`;
+}
+
+export function meter(percent: number, tone = '') {
+  const value = Math.max(0, Math.min(100, Math.round(percent || 0)));
+  return `
+    <div class="flex min-w-[7rem] items-center gap-2">
+      <div class="meter ${tone}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value}"><span style="width:${value}%"></span></div>
+      <span class="num w-9 text-right text-xs text-faint">${value}%</span>
+    </div>`;
 }
 
 export function formatBytes(value: unknown) {
@@ -158,18 +198,41 @@ export function formatBytes(value: unknown) {
 }
 
 export function formatDateTime(value: unknown) {
-  if (!value) return '-';
+  if (!value) return '<span class="text-faint">—</span>';
   const date = new Date(String(value));
-  if (Number.isNaN(date.getTime())) return '-';
-  return `<span class="text-slate-500 tabular-nums">${date.toLocaleString()}</span>`;
+  if (Number.isNaN(date.getTime())) return '<span class="text-faint">—</span>';
+  return `<time class="whitespace-nowrap text-muted" datetime="${date.toISOString()}" title="${escapeHTML(date.toLocaleString())}">${escapeHTML(relativeTime(date))}</time>`;
+}
+
+export function plainDateTime(value: unknown) {
+  if (!value) return '—';
+  const date = new Date(String(value));
+  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString();
 }
 
 export function shortID(value: string, length = 8) {
-  return `<code class="text-[10px] font-mono font-bold text-slate-400 bg-slate-50 px-1.5 py-0.5 rounded border border-slate-100">${escapeHTML(value.slice(0, length))}</code>`;
+  return `<code class="num rounded bg-sunken px-1.5 py-0.5 text-[12px] text-muted" title="${escapeHTML(value)}">${escapeHTML(value.slice(0, length))}</code>`;
 }
 
-export function escapeHTML(value: unknown) {
-  return String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[char] || char));
+/** A short ID that copies the full value when clicked. */
+export function copyID(value: string, length = 8) {
+  if (!value) return '<span class="text-faint">—</span>';
+  return `<button type="button" class="group inline-flex items-center gap-1 rounded" data-copy="${escapeHTML(value)}" aria-label="Copy ${escapeHTML(value)}">${shortID(value, length)}<i data-lucide="copy" class="h-3 w-3 text-faint opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"></i></button>`;
+}
+
+export function detailList(rows: Array<[string, string]>) {
+  return `
+    <dl class="grid gap-x-6 gap-y-3 sm:grid-cols-2">
+      ${rows
+        .map(
+          ([label, value]) => `
+        <div class="min-w-0">
+          <dt class="text-xs text-faint">${escapeHTML(label)}</dt>
+          <dd class="mt-0.5 break-words text-sm">${value}</dd>
+        </div>`
+        )
+        .join('')}
+    </dl>`;
 }
 
 export function readForm(form: HTMLFormElement) {
@@ -185,74 +248,42 @@ export function getChecked(form: HTMLFormElement, name: string) {
   return Boolean(form.querySelector<HTMLInputElement>(`[name="${CSS.escape(name)}"]`)?.checked);
 }
 
-export function closeModal() {
-  document.querySelector('#admin-modal-root')?.replaceChildren();
-}
-
-export function openModal(title: string, body: string, onSubmit?: (form: HTMLFormElement) => void | Promise<void>, submitText?: string) {
-  const root = document.querySelector<HTMLElement>('#admin-modal-root');
-  if (!root) return;
-  
-  const footer = onSubmit ? `
-    <div class="flex items-center justify-end gap-3 border-t border-slate-100 bg-slate-50/50 px-8 py-5">
-      <button class="btn btn-secondary" type="button" data-modal-close>Cancel</button>
-      <button class="btn btn-primary shadow-lg shadow-brand-100" type="submit">${escapeHTML(submitText || 'Confirm Action')}</button>
-    </div>
-  ` : '';
-
-  root.innerHTML = `
-    <div class="fixed inset-0 z-50 flex items-center justify-center p-6" role="dialog" aria-modal="true">
-      <div class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm transition-opacity" data-modal-close></div>
-      <form class="panel relative w-full max-w-xl overflow-hidden rounded-3xl bg-white shadow-2xl transition-all">
-        <div class="flex items-center justify-between border-b border-slate-100 px-8 py-5">
-          <h2 class="text-xl font-bold text-slate-900">${escapeHTML(title)}</h2>
-          <button class="btn btn-ghost h-10 w-10 p-0 rounded-full" type="button" data-modal-close>
-            <i data-lucide="x" class="h-5 w-5"></i>
-          </button>
-        </div>
-        <div class="px-8 py-8 space-y-6">
-          ${body}
-        </div>
-        ${footer}
-      </form>
-    </div>
-  `;
-  root.querySelectorAll('[data-modal-close]').forEach((button) => button.addEventListener('click', closeModal));
-  root.querySelector('form')?.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    if (!onSubmit) return;
-    await onSubmit(event.currentTarget as HTMLFormElement);
-  });
-  // Need to activate icons in the modal too
-  import('lucide').then(({ createIcons, X }) => {
-    createIcons({ icons: { X } });
-  });
-}
-
 export function dangerConfirmationValid(expected: string, actual: string) {
   return expected.trim() !== '' && actual.trim() === expected.trim();
 }
 
-export function toast(message: string, tone: 'info' | 'error' = 'info') {
-  const root = document.querySelector<HTMLElement>('#admin-toast-root');
-  if (!root) return;
-  const node = document.createElement('div');
-  const icon = tone === 'error' ? 'alert-circle' : 'check-circle';
-  const color = tone === 'error' ? 'text-red-600 bg-red-50 border-red-100 shadow-red-100' : 'text-emerald-600 bg-emerald-50 border-emerald-100 shadow-emerald-100';
-  
-  node.className = `panel flex items-center gap-3 rounded-2xl border px-5 py-4 text-sm font-bold shadow-xl animate-in fade-in slide-in-from-right-4 duration-300 ${color}`;
-  node.innerHTML = `
-    <i data-lucide="${icon}" class="h-5 w-5 shrink-0"></i>
-    <p>${escapeHTML(message)}</p>
-  `;
-  root.appendChild(node);
-  
-  import('lucide').then(({ createIcons, AlertCircle, CheckCircle }) => {
-    createIcons({ icons: { AlertCircle, CheckCircle }, nameAttr: 'data-lucide' });
-  });
+export function countActive(values: Array<string | boolean | undefined>) {
+  return values.filter((value) => value !== undefined && value !== '' && value !== false).length;
+}
 
-  setTimeout(() => {
-    node.classList.add('animate-out', 'fade-out', 'slide-out-to-right-4');
-    setTimeout(() => node.remove(), 300);
-  }, 4000);
+export async function copyText(value: string) {
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Dialogs live outside the admin root, so cross-section links inside them are replayed
+ * through a hidden proxy element that the admin router does see.
+ */
+export function bindModalLinks(container: HTMLElement) {
+  container.querySelectorAll<HTMLElement>('[data-goto]').forEach((link) => {
+    link.addEventListener('click', (event) => {
+      event.preventDefault();
+      closeModal();
+      const proxy = document.createElement('button');
+      proxy.type = 'button';
+      proxy.hidden = true;
+      proxy.dataset.goto = link.dataset.goto || '';
+      if (link.dataset.gotoFilter) proxy.dataset.gotoFilter = link.dataset.gotoFilter;
+      const panel = document.querySelector('#admin-panel');
+      if (!panel) return;
+      panel.appendChild(proxy);
+      proxy.click();
+      proxy.remove();
+    });
+  });
 }

@@ -3,6 +3,7 @@ import { dangerConfirmationValid } from './components';
 import { jobCancelAvailable, jobRemoveAvailable } from './jobs';
 import { uploadCancelAvailable } from './uploads';
 import { protectedUserAction } from './users';
+import { joinBytes, splitBytes, validateSetting } from './settings';
 import type { UploadRecord, UserRecord } from './api';
 
 describe('admin action availability', () => {
@@ -27,5 +28,28 @@ describe('admin action availability', () => {
     const user = { ...current, createdAt: '', updatedAt: '' } as UserRecord;
     expect(protectedUserAction(user, current, 'disable')).toContain('disable');
     expect(protectedUserAction(user, current, 'delete')).toContain('delete');
+  });
+});
+
+describe('settings editor', () => {
+  it('round-trips byte sizes through value and unit', () => {
+    expect(splitBytes('10737418240')).toEqual({ value: '10', unit: 'GB' });
+    expect(splitBytes('16777216')).toEqual({ value: '16', unit: 'MB' });
+    expect(joinBytes('10', 'GB')).toBe('10737418240');
+    expect(joinBytes('1.5', 'KB')).toBe('1536');
+    expect(joinBytes('-1', 'MB')).toBe('');
+  });
+
+  it('validates numeric settings before saving', () => {
+    expect(validateSetting('max_concurrent_jobs', '0')).toContain('at least 1');
+    expect(validateSetting('max_concurrent_jobs', '2.5')).toContain('whole number');
+    expect(validateSetting('max_concurrent_jobs', '')).toContain('Enter');
+    expect(validateSetting('max_concurrent_jobs', '4')).toBe('');
+    expect(validateSetting('public_uploads_enabled', 'false')).toBe('');
+  });
+
+  it('keeps upload cancel available until an upload is canceled', () => {
+    expect(uploadCancelAvailable({ status: 'complete' } as UploadRecord)).toBe(true);
+    expect(uploadCancelAvailable({ status: 'canceled' } as UploadRecord)).toBe(false);
   });
 });

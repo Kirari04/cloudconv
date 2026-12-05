@@ -2,6 +2,9 @@ package media
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -250,5 +253,63 @@ func TestUnavailableCodecValidationAndRuntimeCatalog(t *testing.T) {
 	}
 	if len(gif.VideoCodecs) != 0 || len(gif.AudioCodecs) != 0 {
 		t.Fatalf("expected no GIF codec choices, got %#v %#v", gif.VideoCodecs, gif.AudioCodecs)
+	}
+}
+
+func TestProbeUsesMediaContents(t *testing.T) {
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe is required")
+	}
+	cases := []struct {
+		fixture string
+		name    string
+		want    string
+	}{
+		{"test5.png", "photo.bin", "image"},
+		{"test5.mp3", "audio.png", "audio"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("../../testdata", tc.fixture))
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), tc.name)
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			info, err := Probe(context.Background(), path)
+			if err != nil || info.MediaType != tc.want {
+				t.Fatalf("wanted %s, got %+v: %v", tc.want, info, err)
+			}
+		})
+	}
+}
+
+func TestProbeIgnoresAudioCoverArt(t *testing.T) {
+	for _, binary := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(binary); err != nil {
+			t.Skipf("%s is required", binary)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "with-cover.mp3")
+	cmd := exec.Command("ffmpeg", "-v", "error", "-i", "../../testdata/test5.mp3", "-i", "../../testdata/test5.jpg",
+		"-map", "0:a:0", "-map", "1:v:0", "-c", "copy", "-disposition:v", "attached_pic", "-t", "1", path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("add cover art: %v: %s", err, out)
+	}
+	info, err := Probe(context.Background(), path)
+	if err != nil || info.MediaType != "audio" || !info.HasAudio || info.HasVideo {
+		t.Fatalf("expected audio without a video stream, got %+v: %v", info, err)
+	}
+}
+
+func TestAutoSelectsSupportedCodecWhenPreferredEncoderIsMissing(t *testing.T) {
+	restore := SetAvailableEncodersForTest(map[string]bool{"libx265": true, "libmp3lame": true})
+	defer restore()
+	opts, err := ResolveEffectiveCodecs(context.Background(), "mp4", Options{})
+	if err != nil || opts.VideoCodec != "h265" || opts.EffectiveVideoEncoder != "libx265" ||
+		opts.AudioCodec != "mp3" || opts.EffectiveAudioEncoder != "libmp3lame" {
+		t.Fatalf("unexpected auto codecs: %+v, %v", opts, err)
 	}
 }

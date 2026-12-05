@@ -4,12 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +30,7 @@ type Service struct {
 	store     *store.Store
 	cancelMu  sync.Mutex
 	cancelers map[string]context.CancelFunc
+	done      chan struct{}
 }
 
 func New(cfg config.Config, s *store.Store) *Service {
@@ -41,32 +41,63 @@ func New(cfg config.Config, s *store.Store) *Service {
 	}
 }
 
-func (s *Service) Start(ctx context.Context) {
-	go s.cleanupWorker(ctx)
+func (s *Service) Start(ctx context.Context) error {
+	if err := s.store.RequeueInterruptedJobs(ctx); err != nil {
+		return err
+	}
+	s.done = make(chan struct{})
+	go s.run(ctx)
+	return nil
+}
+
+func (s *Service) Wait() {
+	if s.done != nil {
+		<-s.done
+	}
+}
+
+func (s *Service) run(ctx context.Context) {
+	defer close(s.done)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	workers.Add(1)
 	go func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				limit, err := s.store.SettingInt64(ctx, "max_concurrent_jobs")
-				if err != nil || limit < 1 {
-					limit = 1
-				}
-				active, err := s.store.CountJobsByStatus(ctx, "converting")
-				if err != nil || int64(active) >= limit {
-					continue
-				}
-				job, err := s.store.ClaimNextJob(ctx)
-				if err != nil {
-					continue
-				}
-				go s.convert(context.Background(), job)
-			}
-		}
+		defer workers.Done()
+		s.cleanupWorker(ctx)
 	}()
+	finished := make(chan struct{})
+	var running int64
+	for ctx.Err() == nil {
+		limit, err := s.store.SettingInt64(ctx, "max_concurrent_jobs")
+		if err != nil || limit < 1 {
+			limit = 1
+		}
+		for running < limit && ctx.Err() == nil {
+			job, err := s.store.ClaimNextJob(ctx, limit)
+			if err != nil {
+				break
+			}
+			running++
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				s.convert(ctx, job)
+				select {
+				case finished <- struct{}{}:
+				case <-ctx.Done():
+				}
+			}()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-finished:
+			running--
+		}
+	}
 }
 
 func (s *Service) Create(ctx context.Context, upload *store.Upload, targetFormat, preset string, opts media.Options) (*store.Job, string, error) {
@@ -80,81 +111,95 @@ func (s *Service) Create(ctx context.Context, upload *store.Upload, targetFormat
 	opts = media.ApplyPreset(targetFormat, preset, opts)
 	opts.EffectiveVideoEncoder = ""
 	opts.EffectiveAudioEncoder = ""
-	if err := media.Validate(*upload.MediaType, targetFormat, preset, opts); err != nil {
+	if err := media.ValidateContext(ctx, *upload.MediaType, targetFormat, preset, opts); err != nil {
 		return nil, "", err
 	}
 	opts, err := media.ResolveEffectiveCodecs(ctx, targetFormat, opts)
 	if err != nil {
 		return nil, "", err
 	}
-	token := ""
-	tokenHash := upload.AnonymousTokenHash
-	if tokenHash != nil {
-		// The plain token is known only to the caller. The API response will use the token
-		// it received from upload completion rather than asking the job layer to expose it.
-		token = ""
+	maxQueue, err := s.store.SettingInt64(ctx, "max_queue_depth")
+	if err != nil {
+		return nil, "", err
+	}
+	maxDaily, err := s.store.SettingInt64(ctx, "max_jobs_per_ip_per_day")
+	if err != nil {
+		return nil, "", err
 	}
 	now := time.Now().UTC()
-	optionsJSON, _ := json.Marshal(opts)
 	job := store.Job{
 		ID:                 uuid.NewString(),
 		UploadID:           upload.ID,
 		OwnerUserID:        upload.OwnerUserID,
-		AnonymousTokenHash: tokenHash,
+		AnonymousTokenHash: upload.AnonymousTokenHash,
 		Status:             "queued",
 		TargetFormat:       targetFormat,
 		Preset:             preset,
-		OptionsJSON:        string(optionsJSON),
+		OptionsJSON:        media.EncodeOptions(opts),
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
-	if err := s.store.CreateJob(ctx, job); err != nil {
+	queued, created, err := s.store.EnqueueJob(ctx, job, maxQueue, maxDaily)
+	if err != nil {
 		return nil, "", err
 	}
-	_ = s.event(ctx, "info", "job.queued", upload.OwnerUserID, &upload.ID, &job.ID, "job queued", upload.IPAddress, upload.UserAgent, nil)
-	return &job, token, nil
+	if queued.Status == "finished" && queued.OutputPath != nil {
+		if _, err := os.Stat(*queued.OutputPath); errors.Is(err, os.ErrNotExist) {
+			if err := s.store.ClearExpiredJobOutput(ctx, queued.ID); err != nil {
+				return nil, "", err
+			}
+			queued, created, err = s.store.EnqueueJob(ctx, job, maxQueue, maxDaily)
+			if err != nil {
+				return nil, "", err
+			}
+		}
+	}
+	if created {
+		_ = s.event(ctx, "info", "job.queued", upload.OwnerUserID, &upload.ID, &job.ID, "job queued", upload.IPAddress, upload.UserAgent, nil)
+	}
+	return queued, "", nil
+}
+
+func (s *Service) stopConversion(jobID string) {
+	s.cancelMu.Lock()
+	defer s.cancelMu.Unlock()
+	if cancel := s.cancelers[jobID]; cancel != nil {
+		cancel()
+	}
 }
 
 func (s *Service) Cancel(ctx context.Context, jobID string) error {
+	if err := s.store.CancelJob(ctx, jobID); err != nil {
+		return err
+	}
+	s.stopConversion(jobID)
 	job, err := s.store.JobByID(ctx, jobID)
 	if err != nil {
 		return err
 	}
-	if job.Status != "queued" && job.Status != "converting" {
-		return store.ErrTerminalState
-	}
-	s.cancelMu.Lock()
-	cancel := s.cancelers[jobID]
-	s.cancelMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
 	result := artifacts.DeleteJobArtifacts(job, s.cfg.ConvertedDir)
-	if result.ErrorString() != nil {
-		return fmt.Errorf("could not delete partial output: %s", *result.ErrorString())
+	if message := result.ErrorString(); message != nil {
+		_ = s.store.RecordCanceledJobArtifactError(ctx, jobID, *message)
 	}
-	return s.store.CancelJob(ctx, jobID)
+	upload, err := s.store.UploadByID(ctx, job.UploadID)
+	if err == nil {
+		_ = s.event(ctx, "info", "job.canceled", upload.OwnerUserID, &upload.ID, &job.ID, "job canceled", upload.IPAddress, upload.UserAgent, nil)
+	}
+	return nil
 }
 
 func (s *Service) CancelForAdmin(ctx context.Context, jobID, adminUserID, note string) (*store.Job, error) {
-	job, err := s.store.JobByID(ctx, jobID)
+	job, err := s.store.CancelJobForAdmin(ctx, jobID, adminUserID, note, nil)
 	if err != nil {
 		return nil, err
 	}
-	if job.Status != "queued" && job.Status != "converting" {
-		return nil, store.ErrTerminalState
-	}
-	s.cancelMu.Lock()
-	cancel := s.cancelers[jobID]
-	s.cancelMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+	s.stopConversion(jobID)
 	cleanup := artifacts.DeleteJobArtifacts(job, s.cfg.ConvertedDir)
-	artifactError := cleanup.ErrorString()
-	updated, err := s.store.CancelJobForAdmin(ctx, jobID, adminUserID, note, artifactError)
-	if err != nil {
-		return nil, err
+	if message := cleanup.ErrorString(); message != nil {
+		if err := s.store.RecordCanceledJobArtifactError(ctx, jobID, *message); err != nil {
+			return nil, err
+		}
+		job.ArtifactError = message
 	}
 	upload, _ := s.store.UploadByID(ctx, job.UploadID)
 	var ip, ua string
@@ -169,7 +214,7 @@ func (s *Service) CancelForAdmin(ctx context.Context, jobID, adminUserID, note s
 		"errors":      cleanup.Errors,
 	})
 	_ = s.event(ctx, "info", "job.canceled", &adminUserID, &job.UploadID, &job.ID, "job canceled by admin", ip, ua, metadata)
-	return updated, nil
+	return job, nil
 }
 
 func (s *Service) Remove(ctx context.Context, jobID, adminUserID, note string) (*store.Job, bool, *string, error) {
@@ -190,15 +235,6 @@ func (s *Service) Remove(ctx context.Context, jobID, adminUserID, note string) (
 		}
 	}
 	cleanup := artifacts.DeleteJobArtifacts(job, s.cfg.ConvertedDir)
-	if active, err := s.store.NonRemovedActiveJobsByUploadID(ctx, job.UploadID); err != nil {
-		cleanup.Errors = append(cleanup.Errors, err.Error())
-	} else if len(active) == 0 {
-		if upload, err := s.store.UploadByID(ctx, job.UploadID); err == nil {
-			cleanup.Merge(artifacts.DeleteUploadArtifacts(upload, s.cfg.UploadDir))
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			cleanup.Errors = append(cleanup.Errors, err.Error())
-		}
-	}
 	artifactError := cleanup.ErrorString()
 	updated, err := s.store.MarkJobRemoved(ctx, jobID, adminUserID, note, artifactError)
 	if err != nil {
@@ -241,11 +277,21 @@ func (s *Service) JobResponse(ctx context.Context, job *store.Job, token string)
 		out["error"] = "Conversion failed."
 	}
 	if job.Status == "finished" {
-		url := "/download/" + job.ID
-		if token != "" {
-			url += "?token=" + token
+		if job.OutputPath != nil {
+			url := "/download/" + job.ID
+			if token != "" {
+				url += "?token=" + token
+			}
+			out["downloadUrl"] = url
+			if job.FinishedAt != nil {
+				if retention, err := s.store.SettingInt64(ctx, "finished_file_retention_hours"); err == nil && retention > 0 {
+					out["expiresAt"] = job.FinishedAt.Add(time.Duration(retention) * time.Hour).UTC()
+				}
+			}
+		} else {
+			// Retention removed the converted file; the job itself stays visible.
+			out["expired"] = true
 		}
-		out["downloadUrl"] = url
 		if job.OutputSizeBytes != nil {
 			out["outputSizeBytes"] = *job.OutputSizeBytes
 		}
@@ -254,8 +300,7 @@ func (s *Service) JobResponse(ctx context.Context, job *store.Job, token string)
 }
 
 func (s *Service) convert(parent context.Context, job *store.Job) {
-	ctx := parent
-	timeoutMinutes, err := s.store.SettingInt64(ctx, "conversion_timeout_minutes")
+	timeoutMinutes, err := s.store.SettingInt64(parent, "conversion_timeout_minutes")
 	if err != nil || timeoutMinutes < 1 {
 		timeoutMinutes = 240
 	}
@@ -270,121 +315,114 @@ func (s *Service) convert(parent context.Context, job *store.Job) {
 		s.cancelMu.Unlock()
 	}()
 
-	upload, err := s.store.UploadByID(ctx, job.UploadID)
-	if err != nil || upload.SourcePath == nil {
-		_ = s.store.FailJob(context.Background(), job.ID, "upload source file is missing")
-		return
-	}
-	opts := media.DecodeOptions(job.OptionsJSON)
-	opts, err = resolveMissingEffectiveCodecs(ctx, job.TargetFormat, opts)
-	if err != nil {
-		message := "conversion failed: " + err.Error()
-		_ = s.store.FailJob(context.Background(), job.ID, message)
-		_ = s.event(context.Background(), "error", "job.failed", upload.OwnerUserID, &upload.ID, &job.ID, message, upload.IPAddress, upload.UserAgent, nil)
-		return
-	}
 	outputPath := filepath.Join(s.cfg.ConvertedDir, job.ID+"."+media.ExtensionFor(job.TargetFormat))
-	if err := os.MkdirAll(s.cfg.ConvertedDir, 0755); err != nil {
-		_ = s.store.FailJob(context.Background(), job.ID, "could not prepare output directory")
-		return
-	}
-	socketPath := filepath.Join(os.TempDir(), job.ID+".sock")
-	_ = os.Remove(socketPath)
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		_ = s.store.FailJob(context.Background(), job.ID, "failed to initialize progress monitoring")
-		return
-	}
+	published := false
 	defer func() {
-		listener.Close()
-		_ = os.Remove(socketPath)
+		if !published {
+			_ = os.Remove(outputPath)
+		}
 	}()
-	totalDuration := getFileDuration(ctx, *upload.SourcePath)
-	progressDone := make(chan struct{})
-	go func() {
-		defer close(progressDone)
-		monitorProgress(listener, s.store, job.ID, totalDuration)
-	}()
-	cmd := buildFFmpegCommand(ctx, job, upload, opts, *upload.SourcePath, outputPath, socketPath)
-	stderr, err := cmd.StderrPipe()
+	current, err := s.store.JobByID(ctx, job.ID)
+	if err != nil || current.Status != "converting" {
+		return
+	}
+
+	upload, err := s.store.UploadByID(ctx, job.UploadID)
+	fail := func(message string) {
+		if parent.Err() != nil {
+			return
+		}
+		if err := s.store.FailJob(parent, job.ID, message); err == nil && upload != nil {
+			_ = s.event(parent, "error", "job.failed", upload.OwnerUserID, &upload.ID, &job.ID, message, upload.IPAddress, upload.UserAgent, nil)
+		}
+	}
+	if err != nil || upload.Status != "complete" || upload.SourcePath == nil {
+		fail("upload source file is missing")
+		return
+	}
+	source, err := os.Open(*upload.SourcePath)
 	if err != nil {
-		_ = s.store.FailJob(context.Background(), job.ID, "failed to capture converter output")
+		fail("upload source file is missing")
 		return
 	}
+	defer source.Close()
+	opts, err := resolveMissingEffectiveCodecs(ctx, job.TargetFormat, media.DecodeOptions(job.OptionsJSON))
+	if err != nil {
+		fail("conversion failed: " + err.Error())
+		return
+	}
+	if err := os.MkdirAll(s.cfg.ConvertedDir, 0755); err != nil {
+		fail("could not prepare output directory")
+		return
+	}
+	totalDuration := getFileDuration(ctx, source)
+	cmd := buildFFmpegCommand(ctx, job, opts, media.InputDescriptor, outputPath)
+	cmd.Stdin = source
 	var capped cappedBuffer
-	if err := cmd.Start(); err != nil {
-		_ = s.store.FailJob(context.Background(), job.ID, "failed to start converter")
+	cmd.Stderr = &capped
+	progress, err := cmd.StdoutPipe()
+	if err != nil {
+		fail("failed to capture converter progress")
 		return
 	}
-	copyDone := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(&capped, stderr)
-		close(copyDone)
-	}()
-	err = cmd.Wait()
-	<-copyDone
-	listener.Close()
-	select {
-	case <-progressDone:
-	case <-time.After(2 * time.Second):
-	}
-	current, _ := s.store.JobByID(context.Background(), job.ID)
-	if current != nil && (current.Status == "canceled" || current.Status == "removed") {
-		_ = os.Remove(outputPath)
-		if current.Status == "canceled" {
-			_ = s.event(context.Background(), "info", "job.canceled", upload.OwnerUserID, &upload.ID, &job.ID, "job canceled", upload.IPAddress, upload.UserAgent, nil)
+	if err := cmd.Start(); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			fail("conversion timed out")
+		} else {
+			fail("failed to start converter: " + truncate(err.Error(), 1200))
 		}
 		return
 	}
-	if err != nil {
+	monitorProgress(ctx, progress, s.store, job.ID, totalDuration)
+	if err := cmd.Wait(); err != nil {
 		message := "conversion failed"
-		if ctx.Err() == context.DeadlineExceeded {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			message = "conversion timed out"
 		}
 		if details := strings.TrimSpace(capped.String()); details != "" {
 			message += ": " + truncate(details, 1200)
 		}
-		_ = s.store.FailJob(context.Background(), job.ID, message)
-		_ = s.event(context.Background(), "error", "job.failed", upload.OwnerUserID, &upload.ID, &job.ID, message, upload.IPAddress, upload.UserAgent, nil)
-		_ = os.Remove(outputPath)
+		fail(message)
 		return
 	}
-	info, statErr := os.Stat(outputPath)
-	if statErr != nil {
-		_ = s.store.FailJob(context.Background(), job.ID, "conversion finished but output file was not found")
+	info, err := os.Stat(outputPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		fail("conversion finished without a usable output file")
 		return
 	}
-	_ = s.store.FinishJob(context.Background(), job.ID, outputPath, info.Size())
-	_ = os.Remove(*upload.SourcePath)
-	_ = s.event(context.Background(), "info", "job.finished", upload.OwnerUserID, &upload.ID, &job.ID, "job finished", upload.IPAddress, upload.UserAgent, nil)
+	if err := s.store.FinishJob(parent, job.ID, outputPath, info.Size()); err != nil {
+		if !errors.Is(err, store.ErrTerminalState) && parent.Err() == nil {
+			fail("could not record conversion output")
+		}
+		return
+	}
+	published = true
+	_ = s.event(parent, "info", "job.finished", upload.OwnerUserID, &upload.ID, &job.ID, "job finished", upload.IPAddress, upload.UserAgent, nil)
 }
 
-func buildFFmpegCommand(ctx context.Context, job *store.Job, upload *store.Upload, opts media.Options, inputPath, outputPath, socketPath string) *exec.Cmd {
-	args := []string{"-nostdin", "-hide_banner", "-i", inputPath, "-progress", "unix://" + socketPath}
+func buildFFmpegCommand(ctx context.Context, job *store.Job, opts media.Options, inputPath, outputPath string) *exec.Cmd {
+	args := []string{"-nostdin", "-hide_banner", "-i", inputPath, "-progress", "pipe:1"}
 	format := job.TargetFormat
 	switch media.OutputKind(format) {
 	case "video":
 		if format == "gif" {
-			args = append(args, "-map", "0:v:0", "-an")
+			args = append(args, "-map", "0:V:0", "-an")
 			loop := "0"
 			if !opts.Loop {
 				loop = "-1"
 			}
 			fps := defaultInt(opts.Framerate, 15)
 			width := defaultInt(opts.MaxWidth, 480)
-			filter := fmt.Sprintf("fps=%d,scale=%d:-2:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse", fps, width)
+			filter := fmt.Sprintf("fps=%d,scale='min(iw,%d)':-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse", fps, width)
 			args = append(args, "-loop", loop, "-vf", filter)
 		} else {
-			args = append(args, "-map", "0:v:0", "-map", "0:a?")
+			args = append(args, "-map", "0:V:0", "-map", "0:a?")
 			videoCodec := resolveVideoCodec(ctx, format, opts)
 			audioCodec := resolveAudioCodec(ctx, format, opts)
 			args = appendVideoCodecArgs(args, format, job.Preset, videoCodec, opts)
 			var vf []string
 			if opts.MaxHeight != 0 {
-				vf = append(vf, fmt.Sprintf("scale=-2:%d", opts.MaxHeight))
-			}
-			if upload.OriginalFilename != "" && strings.HasSuffix(strings.ToLower(upload.OriginalFilename), ".gif") {
-				vf = append(vf, "format=yuv420p")
+				vf = append(vf, fmt.Sprintf("scale=-2:'max(2,trunc(min(ih,%d)/2)*2)'", opts.MaxHeight))
 			}
 			if len(vf) > 0 {
 				args = append(args, "-vf", strings.Join(vf, ","))
@@ -404,7 +442,7 @@ func buildFFmpegCommand(ctx context.Context, job *store.Job, upload *store.Uploa
 			}
 		}
 	case "audio":
-		args = append(args, "-map", "0:a?")
+		args = append(args, "-map", "0:a:0")
 		switch format {
 		case "mp3":
 			args = append(args, "-c:a", "libmp3lame")
@@ -419,10 +457,10 @@ func buildFFmpegCommand(ctx context.Context, job *store.Job, upload *store.Uploa
 			args = append(args, "-b:a", fmt.Sprintf("%dk", opts.AudioBitrate))
 		}
 	case "image":
-		args = append(args, "-map", "0:v:0", "-frames:v", "1")
+		args = append(args, "-map", "0:V:0", "-frames:v", "1")
 		var vf []string
 		if opts.MaxWidth != 0 {
-			vf = append(vf, fmt.Sprintf("scale=%d:-1", opts.MaxWidth))
+			vf = append(vf, fmt.Sprintf("scale='min(iw,%d)':-1'", opts.MaxWidth))
 		}
 		if len(vf) > 0 {
 			args = append(args, "-vf", strings.Join(vf, ","))
@@ -448,21 +486,20 @@ func resolveMissingEffectiveCodecs(ctx context.Context, format string, opts medi
 	if media.OutputKind(format) != "video" || format == "gif" {
 		return opts, nil
 	}
-	videoCodec := media.ResolveVideoCodec(format, opts)
-	if videoCodec.ID != "" && opts.EffectiveVideoEncoder == "" {
-		encoder, ok := media.ResolveRuntimeCodecEncoder(ctx, videoCodec)
-		if !ok {
-			return opts, fmt.Errorf("video codec %s is not available on this server", videoCodec.ID)
-		}
-		opts.EffectiveVideoEncoder = encoder
+	if opts.EffectiveVideoEncoder != "" && opts.EffectiveAudioEncoder != "" {
+		return opts, nil
 	}
-	audioCodec := media.ResolveAudioCodec(format, opts)
-	if audioCodec.ID != "" && opts.EffectiveAudioEncoder == "" {
-		encoder, ok := media.ResolveRuntimeCodecEncoder(ctx, audioCodec)
-		if !ok {
-			return opts, fmt.Errorf("audio codec %s is not available on this server", audioCodec.ID)
-		}
-		opts.EffectiveAudioEncoder = encoder
+	resolved, err := media.ResolveEffectiveCodecs(ctx, format, opts)
+	if err != nil {
+		return opts, err
+	}
+	if opts.EffectiveVideoEncoder == "" {
+		opts.VideoCodec = resolved.VideoCodec
+		opts.EffectiveVideoEncoder = resolved.EffectiveVideoEncoder
+	}
+	if opts.EffectiveAudioEncoder == "" {
+		opts.AudioCodec = resolved.AudioCodec
+		opts.EffectiveAudioEncoder = resolved.EffectiveAudioEncoder
 	}
 	return opts, nil
 }
@@ -490,7 +527,7 @@ func resolveAudioCodec(ctx context.Context, format string, opts media.Options) m
 func appendVideoCodecArgs(args []string, format, preset string, codec media.CodecChoice, opts media.Options) []string {
 	switch codec.ID {
 	case "h264":
-		args = append(args, "-c:v", codec.Encoder, "-profile:v", "baseline", "-level", "3.0", "-pix_fmt", "yuv420p")
+		args = append(args, "-c:v", codec.Encoder, "-profile:v", "baseline", "-pix_fmt", "yuv420p")
 	case "h265":
 		args = append(args, "-c:v", codec.Encoder, "-pix_fmt", "yuv420p")
 		if format == "mp4" || format == "mov" {
@@ -553,8 +590,9 @@ func appendAudioCodecArgs(args []string, _ string, codec media.CodecChoice) []st
 	return append(args, "-c:a", codec.Encoder)
 }
 
-func getFileDuration(ctx context.Context, filePath string) float64 {
-	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", filePath)
+func getFileDuration(ctx context.Context, source *os.File) float64 {
+	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", media.InputDescriptor)
+	cmd.Stdin = source
 	output, err := cmd.Output()
 	if err != nil {
 		return 0
@@ -567,32 +605,17 @@ func getFileDuration(ctx context.Context, filePath string) float64 {
 	return duration
 }
 
-func monitorProgress(listener net.Listener, st *store.Store, jobID string, totalDuration float64) {
-	conn, err := listener.Accept()
-	if err != nil {
-		return
-	}
-	defer conn.Close()
-	scanner := bufio.NewScanner(conn)
+func monitorProgress(ctx context.Context, reader io.Reader, st *store.Store, jobID string, totalDuration float64) {
+	scanner := bufio.NewScanner(reader)
 	for scanner.Scan() {
-		parts := strings.SplitN(scanner.Text(), "=", 2)
-		if len(parts) != 2 {
+		key, value, ok := strings.Cut(scanner.Text(), "=")
+		if !ok || (key != "out_time_us" && key != "out_time_ms") || totalDuration <= 0 {
 			continue
 		}
-		switch parts[0] {
-		case "out_time_ms":
-			currentTimeMs, err := strconv.ParseInt(parts[1], 10, 64)
-			if err == nil && totalDuration > 0 {
-				progress := int(((float64(currentTimeMs) / 1000000.0) / totalDuration) * 100)
-				if progress > 100 {
-					progress = 100
-				}
-				_ = st.UpdateJobProgress(context.Background(), jobID, progress)
-			}
-		case "progress":
-			if parts[1] == "end" {
-				_ = st.UpdateJobProgress(context.Background(), jobID, 100)
-			}
+		elapsed, err := strconv.ParseInt(value, 10, 64)
+		if err == nil && elapsed > 0 {
+			percentage := min(99, float64(elapsed)/1_000_000/totalDuration*100)
+			_ = st.UpdateJobProgress(ctx, jobID, int(percentage))
 		}
 	}
 }
@@ -600,35 +623,39 @@ func monitorProgress(listener net.Listener, st *store.Store, jobID string, total
 func (s *Service) cleanupWorker(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
-	for {
+	for ctx.Err() == nil {
+		if err := s.cleanupOutputs(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("clean up converted files: %v", err)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			timeoutMinutes, err := s.store.SettingInt64(ctx, "upload_inactivity_timeout_minutes")
-			if err != nil || timeoutMinutes < 1 {
-				timeoutMinutes = 30
-			}
-			inactive, err := s.store.CancelInactiveUploads(ctx, time.Now().UTC().Add(-time.Duration(timeoutMinutes)*time.Minute))
-			if err == nil {
-				for _, upload := range inactive {
-					_ = os.RemoveAll(filepath.Join(s.cfg.UploadDir, upload.ID))
-					_ = s.event(ctx, "info", "upload.canceled", upload.OwnerUserID, &upload.ID, nil, "upload canceled after inactivity", upload.IPAddress, upload.UserAgent, nil)
-				}
-			}
-			retentionHours, err := s.store.SettingInt64(ctx, "failed_upload_retention_hours")
-			if err != nil || retentionHours < 1 {
-				retentionHours = 24
-			}
-			paths, err := s.store.CleanupExpired(ctx, time.Now().UTC().Add(-time.Duration(retentionHours)*time.Hour))
-			if err == nil {
-				for _, path := range paths {
-					_ = os.Remove(path)
-				}
-			}
-			_ = s.store.CleanupSessions(ctx)
 		}
 	}
+}
+
+func (s *Service) cleanupOutputs(ctx context.Context) error {
+	retention, err := s.store.SettingInt64(ctx, "finished_file_retention_hours")
+	if err != nil {
+		return err
+	}
+	cutoff := time.Now().UTC().Add(-time.Duration(retention) * time.Hour)
+	expired, err := s.store.ExpiredJobOutputs(ctx, cutoff)
+	if err != nil {
+		return err
+	}
+	for _, job := range expired {
+		cleanup := artifacts.DeleteJobArtifacts(&job, s.cfg.ConvertedDir)
+		if message := cleanup.ErrorString(); message != nil {
+			log.Printf("clean up converted file for job %s: %s", job.ID, *message)
+			continue
+		}
+		if err := s.store.ClearExpiredJobOutput(ctx, job.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) event(ctx context.Context, level, kind string, actor, uploadID, jobID *string, message, ip, ua string, metadata *string) error {

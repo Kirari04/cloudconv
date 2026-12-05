@@ -38,7 +38,14 @@ func main() {
 	authSvc := auth.New(st, cfg.CookieSecure)
 	uploadSvc := uploads.New(cfg, st)
 	jobSvc := jobs.New(cfg, st)
-	jobSvc.Start(ctx)
+	if err := jobSvc.Start(ctx); err != nil {
+		log.Fatalf("failed to start conversion workers: %v", err)
+	}
+	uploadCleanupDone := make(chan struct{})
+	go func() {
+		defer close(uploadCleanupDone)
+		uploadSvc.RunCleanup(ctx)
+	}()
 	server := apphttp.New(cfg, st, authSvc, uploadSvc, jobSvc)
 
 	httpServer := &http.Server{
@@ -59,4 +66,6 @@ func main() {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("server shutdown failed: %v", err)
 	}
+	jobSvc.Wait()
+	<-uploadCleanupDone
 }

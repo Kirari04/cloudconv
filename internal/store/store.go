@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -38,6 +39,10 @@ type Store struct {
 }
 
 var ErrTerminalState = errors.New("record is already terminal")
+var ErrSetupCompleted = errors.New("setup has already been completed")
+var ErrQueueFull = errors.New("conversion queue is currently full")
+var ErrDailyJobLimit = errors.New("daily conversion limit reached for this IP")
+var ErrUploadUnavailable = errors.New("upload source is no longer available")
 
 const uploadSelectColumns = `id, owner_user_id, anonymous_token_hash, original_filename, source_path, media_type, detected_mime, size_bytes, bytes_received, chunk_size_bytes, chunk_count, status, ip_address, user_agent, created_at, updated_at, expires_at, canceled_at, canceled_by_user_id, artifacts_deleted_at, artifact_error, admin_note`
 
@@ -309,14 +314,45 @@ func (s *Store) UpdateSettings(ctx context.Context, settings map[string]string) 
 	defer tx.Rollback()
 	now := nowString()
 	for key, value := range settings {
-		if _, ok := DefaultSettings[key]; !ok {
-			return fmt.Errorf("unknown setting: %s", key)
+		normalized, err := normalizeSetting(key, value)
+		if err != nil {
+			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE settings SET value = ?, updated_at = ? WHERE key = ?`, value, now, key); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE settings SET value = ?, updated_at = ? WHERE key = ?`, normalized, now, key); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+func normalizeSetting(key, value string) (string, error) {
+	if _, ok := DefaultSettings[key]; !ok {
+		return "", fmt.Errorf("unknown setting: %s", key)
+	}
+	value = strings.TrimSpace(value)
+	if key == "public_uploads_enabled" {
+		enabled, err := strconv.ParseBool(value)
+		if err != nil {
+			return "", fmt.Errorf("%s must be true or false", key)
+		}
+		return strconv.FormatBool(enabled), nil
+	}
+	minimum, maximum := int64(0), int64(math.MaxInt64)
+	switch key {
+	case "max_upload_bytes", "chunk_size_bytes", "max_concurrent_jobs":
+		minimum = 1
+	case "conversion_timeout_minutes", "upload_inactivity_timeout_minutes":
+		minimum, maximum = 1, math.MaxInt64/int64(time.Minute)
+	case "finished_file_retention_hours", "failed_upload_retention_hours":
+		minimum, maximum = 1, math.MaxInt64/int64(time.Hour)
+	case "event_retention_days":
+		minimum, maximum = 1, math.MaxInt64/int64(24*time.Hour)
+	}
+	number, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || number < minimum || number > maximum {
+		return "", fmt.Errorf("%s must be a whole number between %d and %d", key, minimum, maximum)
+	}
+	return strconv.FormatInt(number, 10), nil
 }
 
 func (s *Store) HasAdmin(ctx context.Context) (bool, error) {
@@ -328,6 +364,20 @@ func (s *Store) HasAdmin(ctx context.Context) (bool, error) {
 func (s *Store) CreateUser(ctx context.Context, u User) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO users(id, email, password_hash, role, disabled, created_at, updated_at, last_login_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
 		u.ID, strings.ToLower(u.Email), u.PasswordHash, u.Role, boolInt(u.Disabled), formatTime(u.CreatedAt), formatTime(u.UpdatedAt), nullableTime(u.LastLoginAt))
+	return err
+}
+
+func (s *Store) CreateFirstAdmin(ctx context.Context, u User) error {
+	result, err := s.db.ExecContext(ctx, `INSERT INTO users(id, email, password_hash, role, disabled, created_at, updated_at)
+		SELECT ?, ?, ?, 'admin', 0, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users WHERE role = 'admin')`,
+		u.ID, u.Email, u.PasswordHash, formatTime(u.CreatedAt), formatTime(u.UpdatedAt))
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return ErrSetupCompleted
+	}
 	return err
 }
 
@@ -444,10 +494,34 @@ func (s *Store) MarkLogin(ctx context.Context, id string) error {
 	return err
 }
 
-func (s *Store) CreateSession(ctx context.Context, session Session) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO sessions(id, token_hash, user_id, csrf_token, expires_at, created_at, ip_address, user_agent) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-		session.ID, session.TokenHash, session.UserID, session.CSRFToken, formatTime(session.ExpiresAt), formatTime(session.CreatedAt), session.IPAddress, session.UserAgent)
+func (s *Store) CreateSession(ctx context.Context, session Session, passwordHash string) error {
+	result, err := s.db.ExecContext(ctx, `INSERT INTO sessions(id, token_hash, user_id, csrf_token, expires_at, created_at, ip_address, user_agent)
+		SELECT ?, ?, id, ?, ?, ?, ?, ? FROM users WHERE id = ? AND password_hash = ? AND disabled = 0`,
+		session.ID, session.TokenHash, session.CSRFToken, formatTime(session.ExpiresAt), formatTime(session.CreatedAt),
+		session.IPAddress, session.UserAgent, session.UserID, passwordHash)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return errors.New("invalid email or password")
+	}
 	return err
+}
+
+func (s *Store) ResetUserPassword(ctx context.Context, id, hash string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, hash, nowString(), id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) SessionByTokenHash(ctx context.Context, tokenHash string) (*Session, *User, error) {
@@ -554,50 +628,36 @@ func (s *Store) ListUploadsFiltered(ctx context.Context, filter AdminUploadFilte
 	return out, total, rows.Err()
 }
 
-func (s *Store) UpdateUploadChunk(ctx context.Context, uploadID string, chunk UploadChunk) error {
+func (s *Store) UpdateUploadChunk(ctx context.Context, uploadID string, chunk UploadChunk) (string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE uploads SET updated_at = ? WHERE id = ? AND status = 'uploading'`, nowString(), uploadID)
+	if err != nil {
+		return "", err
+	}
+	if err := requireUploadTransition(result); err != nil {
+		return "", err
+	}
+	var previousPath string
+	err = tx.QueryRowContext(ctx, `SELECT path FROM upload_chunks WHERE upload_id = ? AND chunk_index = ?`, uploadID, chunk.Index).Scan(&previousPath)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO upload_chunks(upload_id, chunk_index, size_bytes, sha256, path, received_at)
 		VALUES(?, ?, ?, ?, ?, ?)
 		ON CONFLICT(upload_id, chunk_index) DO UPDATE SET size_bytes = excluded.size_bytes, sha256 = excluded.sha256, path = excluded.path, received_at = excluded.received_at`,
 		uploadID, chunk.Index, chunk.SizeBytes, nullableStringPtr(chunk.SHA256), chunk.Path, formatTime(chunk.ReceivedAt))
 	if err != nil {
-		return err
+		return "", err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE uploads SET bytes_received = COALESCE((SELECT SUM(size_bytes) FROM upload_chunks WHERE upload_id = ?), 0), updated_at = ? WHERE id = ?`, uploadID, nowString(), uploadID)
+	_, err = tx.ExecContext(ctx, `UPDATE uploads SET bytes_received = COALESCE((SELECT SUM(size_bytes) FROM upload_chunks WHERE upload_id = ?), 0) WHERE id = ?`, uploadID, uploadID)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return tx.Commit()
-}
-
-func (s *Store) MissingChunks(ctx context.Context, uploadID string, chunkCount int) ([]int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT chunk_index FROM upload_chunks WHERE upload_id = ? ORDER BY chunk_index`, uploadID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	seen := make(map[int]bool)
-	for rows.Next() {
-		var idx int
-		if err := rows.Scan(&idx); err != nil {
-			return nil, err
-		}
-		seen[idx] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	missing := make([]int, 0)
-	for i := 0; i < chunkCount; i++ {
-		if !seen[i] {
-			missing = append(missing, i)
-		}
-	}
-	return missing, nil
+	return previousPath, tx.Commit()
 }
 
 func (s *Store) Chunks(ctx context.Context, uploadID string) ([]UploadChunk, error) {
@@ -622,19 +682,43 @@ func (s *Store) Chunks(ctx context.Context, uploadID string) ([]UploadChunk, err
 }
 
 func (s *Store) CompleteUpload(ctx context.Context, uploadID, sourcePath, mediaType, detectedMIME string) error {
-	now := nowString()
-	_, err := s.db.ExecContext(ctx, `UPDATE uploads SET source_path = ?, media_type = ?, detected_mime = ?, status = 'complete', updated_at = ? WHERE id = ?`, sourcePath, mediaType, detectedMIME, now, uploadID)
-	return err
+	result, err := s.db.ExecContext(ctx, `UPDATE uploads SET source_path = ?, media_type = ?, detected_mime = ?, status = 'complete', updated_at = ? WHERE id = ? AND status = 'assembling'`, sourcePath, mediaType, detectedMIME, nowString(), uploadID)
+	if err != nil {
+		return err
+	}
+	return requireUploadTransition(result)
 }
 
-func (s *Store) UpdateUploadStatus(ctx context.Context, uploadID, status string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE uploads SET status = ?, updated_at = ? WHERE id = ?`, status, nowString(), uploadID)
+func (s *Store) BeginUploadAssembly(ctx context.Context, uploadID string) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE uploads SET status = 'assembling', updated_at = ? WHERE id = ? AND status IN ('uploading', 'assembling', 'error', 'complete')`, nowString(), uploadID)
+	if err != nil {
+		return err
+	}
+	return requireUploadTransition(result)
+}
+
+func (s *Store) ResetUploadAssembly(ctx context.Context, uploadID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE uploads SET status = 'uploading', updated_at = ? WHERE id = ? AND status IN ('assembling', 'error')`, nowString(), uploadID)
 	return err
 }
 
 func (s *Store) TouchUpload(ctx context.Context, uploadID string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE uploads SET updated_at = ? WHERE id = ? AND status = 'uploading'`, nowString(), uploadID)
-	return err
+	result, err := s.db.ExecContext(ctx, `UPDATE uploads SET updated_at = ? WHERE id = ? AND status = 'uploading'`, nowString(), uploadID)
+	if err != nil {
+		return err
+	}
+	return requireUploadTransition(result)
+}
+
+func requireUploadTransition(result sql.Result) error {
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return ErrTerminalState
+	}
+	return nil
 }
 
 func (s *Store) CreateJob(ctx context.Context, job Job) error {
@@ -643,6 +727,60 @@ func (s *Store) CreateJob(ctx context.Context, job Job) error {
 		job.ID, job.UploadID, nullableStringPtr(job.OwnerUserID), nullableStringPtr(job.AnonymousTokenHash), job.Status, job.TargetFormat, job.Preset, job.OptionsJSON, job.ProgressPercentage,
 		nullableStringPtr(job.OutputPath), nullableInt64Ptr(job.OutputSizeBytes), nullableStringPtr(job.ErrorMessage), nullableTime(job.StartedAt), nullableTime(job.FinishedAt), formatTime(job.CreatedAt), formatTime(job.UpdatedAt))
 	return err
+}
+
+// EnqueueJob reuses an equivalent live job or creates one after checking admission limits.
+func (s *Store) EnqueueJob(ctx context.Context, job Job, maxQueue, maxDaily int64) (*Job, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+
+	var ip sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT ip_address FROM uploads WHERE id = ? AND status = 'complete' AND source_path IS NOT NULL AND media_type IS NOT NULL`, job.UploadID).Scan(&ip)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, ErrUploadUnavailable
+	}
+	if err != nil {
+		return nil, false, err
+	}
+
+	existing, err := scanJob(tx.QueryRowContext(ctx, `SELECT `+jobSelectColumns+` FROM jobs
+		WHERE upload_id = ? AND target_format = ? AND preset = ? AND options_json = ?
+		AND (status IN ('queued','converting') OR (status = 'finished' AND output_path IS NOT NULL))
+		ORDER BY created_at DESC, id DESC LIMIT 1`, job.UploadID, job.TargetFormat, job.Preset, job.OptionsJSON))
+	if err == nil {
+		return existing, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, false, err
+	}
+
+	var count int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status IN ('queued','converting')`).Scan(&count); err != nil {
+		return nil, false, err
+	}
+	if count >= maxQueue {
+		return nil, false, ErrQueueFull
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs j JOIN uploads u ON u.id = j.upload_id
+		WHERE COALESCE(u.ip_address, '') = ? AND j.created_at >= ?`, ip.String, formatTime(job.CreatedAt.Add(-24*time.Hour))).Scan(&count); err != nil {
+		return nil, false, err
+	}
+	if count >= maxDaily {
+		return nil, false, ErrDailyJobLimit
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO jobs(id, upload_id, owner_user_id, anonymous_token_hash, status, target_format, preset, options_json, created_at, updated_at)
+		VALUES(?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`, job.ID, job.UploadID, nullableStringPtr(job.OwnerUserID), nullableStringPtr(job.AnonymousTokenHash),
+		job.TargetFormat, job.Preset, job.OptionsJSON, formatTime(job.CreatedAt), formatTime(job.UpdatedAt))
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return &job, true, nil
 }
 
 func (s *Store) JobByID(ctx context.Context, id string) (*Job, error) {
@@ -751,46 +889,45 @@ func (s *Store) NonRemovedActiveJobsByUploadID(ctx context.Context, uploadID str
 	return out, rows.Err()
 }
 
-func (s *Store) ClaimNextJob(ctx context.Context) (*Job, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	row := tx.QueryRowContext(ctx, `SELECT id FROM jobs WHERE status = 'queued' ORDER BY created_at LIMIT 1`)
-	var id string
-	if err := row.Scan(&id); err != nil {
-		return nil, err
-	}
+func (s *Store) ClaimNextJob(ctx context.Context, limit int64) (*Job, error) {
 	now := nowString()
-	result, err := tx.ExecContext(ctx, `UPDATE jobs SET status = 'converting', started_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'`, now, now, id)
-	if err != nil {
-		return nil, err
-	}
-	affected, _ := result.RowsAffected()
-	if affected != 1 {
-		return nil, errors.New("job already claimed")
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return s.JobByID(ctx, id)
+	return scanJob(s.db.QueryRowContext(ctx, `UPDATE jobs SET status = 'converting', started_at = ?, updated_at = ?
+		WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY created_at, id LIMIT 1)
+		AND (SELECT COUNT(*) FROM jobs WHERE status = 'converting') < ?
+		RETURNING `+jobSelectColumns, now, now, limit))
+}
+
+func (s *Store) RequeueInterruptedJobs(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET status = 'queued', progress_percentage = 0, started_at = NULL, updated_at = ?
+		WHERE status = 'converting'`, nowString())
+	return err
 }
 
 func (s *Store) UpdateJobProgress(ctx context.Context, id string, progress int) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET progress_percentage = ?, updated_at = ? WHERE id = ? AND status = 'converting'`, progress, nowString(), id)
+	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET progress_percentage = ?, updated_at = ? WHERE id = ? AND status = 'converting' AND progress_percentage < ?`, progress, nowString(), id, progress)
 	return err
 }
 
 func (s *Store) FinishJob(ctx context.Context, id, outputPath string, size int64) error {
 	now := nowString()
-	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET status = 'finished', progress_percentage = 100, output_path = ?, output_size_bytes = ?, finished_at = ?, updated_at = ? WHERE id = ? AND status = 'converting'`, outputPath, size, now, now, id)
-	return err
+	result, err := s.db.ExecContext(ctx, `UPDATE jobs SET status = 'finished', progress_percentage = 100, output_path = ?, output_size_bytes = ?, finished_at = ?, updated_at = ? WHERE id = ? AND status = 'converting'`, outputPath, size, now, now, id)
+	return requireJobUpdate(result, err)
 }
 
 func (s *Store) FailJob(ctx context.Context, id, message string) error {
 	now := nowString()
-	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET status = 'error', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND status IN ('queued','converting')`, message, now, now, id)
+	result, err := s.db.ExecContext(ctx, `UPDATE jobs SET status = 'error', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND status IN ('queued','converting')`, message, now, now, id)
+	return requireJobUpdate(result, err)
+}
+
+func requireJobUpdate(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return ErrTerminalState
+	}
 	return err
 }
 
@@ -835,6 +972,36 @@ func (s *Store) CancelJobForAdmin(ctx context.Context, jobID, adminID, note stri
 	return s.JobByID(ctx, jobID)
 }
 
+func (s *Store) RecordCanceledJobArtifactError(ctx context.Context, jobID, message string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET artifact_error = ?, updated_at = ? WHERE id = ? AND status = 'canceled'`, message, nowString(), jobID)
+	return err
+}
+
+func (s *Store) ExpiredJobOutputs(ctx context.Context, before time.Time) ([]Job, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+jobSelectColumns+` FROM jobs
+		WHERE status = 'finished' AND output_path IS NOT NULL AND COALESCE(finished_at, updated_at) <= ?`, formatTime(before))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var jobs []Job
+	for rows.Next() {
+		job, err := scanJobRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, *job)
+	}
+	return jobs, rows.Err()
+}
+
+func (s *Store) ClearExpiredJobOutput(ctx context.Context, jobID string) error {
+	now := nowString()
+	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET output_path = NULL, artifacts_deleted_at = ?, artifact_error = NULL, updated_at = ?
+		WHERE id = ? AND status = 'finished' AND output_path IS NOT NULL`, now, now, jobID)
+	return err
+}
+
 func (s *Store) MarkJobRemoved(ctx context.Context, jobID, adminID, note string, artifactError *string) (*Job, error) {
 	now := nowString()
 	var deletedAt any
@@ -860,29 +1027,8 @@ func (s *Store) MarkJobRemoved(ctx context.Context, jobID, adminID, note string,
 	return s.JobByID(ctx, jobID)
 }
 
-func (s *Store) CancelUploadForAdmin(ctx context.Context, uploadID, adminID, note string, artifactError *string) (*Upload, error) {
-	now := nowString()
-	var deletedAt any
-	if artifactError == nil {
-		deletedAt = now
-	}
-	result, err := s.db.ExecContext(ctx, `UPDATE uploads SET status = 'canceled', canceled_at = ?, canceled_by_user_id = ?, artifacts_deleted_at = ?, artifact_error = ?, admin_note = ?, updated_at = ? WHERE id = ?`,
-		now, adminID, deletedAt, nullableStringPtr(artifactError), nullableNote(note), now, uploadID)
-	if err != nil {
-		return nil, err
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if affected != 1 {
-		return nil, sql.ErrNoRows
-	}
-	return s.UploadByID(ctx, uploadID)
-}
-
 func (s *Store) QueuePosition(ctx context.Context, id string) (int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM jobs WHERE status = 'queued' ORDER BY created_at`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM jobs WHERE status = 'queued' ORDER BY created_at, id`)
 	if err != nil {
 		return 0, err
 	}
@@ -898,7 +1044,10 @@ func (s *Store) QueuePosition(ctx context.Context, id string) (int, error) {
 		}
 		pos++
 	}
-	return 0, rows.Err()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	return 0, sql.ErrNoRows
 }
 
 func (s *Store) CountJobsByStatus(ctx context.Context, statuses ...string) (int, error) {
@@ -1051,46 +1200,75 @@ func (s *Store) Summary(ctx context.Context) (map[string]any, error) {
 	return out, nil
 }
 
-func (s *Store) CancelInactiveUploads(ctx context.Context, cutoff time.Time) ([]Upload, error) {
-	now := nowString()
-	rows, err := s.db.QueryContext(ctx, `UPDATE uploads SET status = 'canceled', canceled_at = ?, updated_at = ? WHERE status = 'uploading' AND updated_at < ? RETURNING `+uploadSelectColumns, now, now, formatTime(cutoff))
-	if err != nil {
-		return nil, err
-	}
-	inactive := make([]Upload, 0)
-	for rows.Next() {
-		upload, err := scanUploadRows(rows)
-		if err != nil {
-			rows.Close()
-			return nil, err
-		}
-		inactive = append(inactive, *upload)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-	return inactive, nil
+func (s *Store) InactiveUploadIDs(ctx context.Context, cutoff time.Time) ([]string, error) {
+	return s.uploadIDs(ctx, `SELECT id FROM uploads WHERE status = 'uploading' AND updated_at < ?`, formatTime(cutoff))
 }
 
-func (s *Store) CleanupExpired(ctx context.Context, before time.Time) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT source_path FROM uploads WHERE expires_at < ? AND source_path IS NOT NULL`, formatTime(before))
+func (s *Store) CancelInactiveUpload(ctx context.Context, uploadID string, cutoff time.Time) (*Upload, error) {
+	now := nowString()
+	row := s.db.QueryRowContext(ctx, `UPDATE uploads SET status = 'canceled', canceled_at = ?, updated_at = ?
+		WHERE id = ? AND status = 'uploading' AND updated_at < ? RETURNING `+uploadSelectColumns, now, now, uploadID, formatTime(cutoff))
+	return scanUpload(row)
+}
+
+func (s *Store) BeginAdminUploadCancel(ctx context.Context, uploadID, adminID, note string) (*Upload, error) {
+	now := nowString()
+	row := s.db.QueryRowContext(ctx, `UPDATE uploads SET status = 'canceled', canceled_at = ?, canceled_by_user_id = ?, admin_note = ?, updated_at = ?
+		WHERE id = ? RETURNING `+uploadSelectColumns, now, adminID, nullableNote(note), now, uploadID)
+	return scanUpload(row)
+}
+
+const uploadRetentionCondition = `
+	((status = 'complete' AND expires_at <= ?) OR
+	 (status IN ('uploading', 'assembling', 'error', 'canceled') AND updated_at <= ?) OR
+	 status = 'expired')
+	AND NOT EXISTS (SELECT 1 FROM jobs WHERE upload_id = uploads.id AND status IN ('queued', 'converting'))
+	AND (artifacts_deleted_at IS NULL OR NOT EXISTS (SELECT 1 FROM jobs WHERE upload_id = uploads.id))
+`
+
+func (s *Store) ExpirableUploadIDs(ctx context.Context, now, failedBefore time.Time) ([]string, error) {
+	return s.uploadIDs(ctx, `SELECT id FROM uploads WHERE `+uploadRetentionCondition, formatTime(now), formatTime(failedBefore))
+}
+
+func (s *Store) uploadIDs(ctx context.Context, query string, args ...any) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	var paths []string
+	defer rows.Close()
+	var ids []string
 	for rows.Next() {
-		var path string
-		if err := rows.Scan(&path); err != nil {
-			rows.Close()
+		var id string
+		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		paths = append(paths, path)
+		ids = append(ids, id)
 	}
-	rows.Close()
-	_, err = s.db.ExecContext(ctx, `DELETE FROM uploads WHERE expires_at < ? AND status IN ('uploading','complete','error','canceled')`, formatTime(before))
-	return paths, err
+	return ids, rows.Err()
+}
+
+func (s *Store) ExpireUpload(ctx context.Context, uploadID string, now, failedBefore time.Time) (*Upload, error) {
+	// Claim the upload before touching its source. Job admission checks that the
+	// same upload is still complete, and an existing active job blocks expiry.
+	row := s.db.QueryRowContext(ctx, `UPDATE uploads SET status = CASE WHEN status = 'canceled' THEN status ELSE 'expired' END
+		WHERE id = ? AND `+uploadRetentionCondition+` RETURNING `+uploadSelectColumns, uploadID, formatTime(now), formatTime(failedBefore))
+	return scanUpload(row)
+}
+
+func (s *Store) RecordUploadArtifactCleanup(ctx context.Context, uploadID string, artifactError *string) error {
+	var deletedAt any
+	if artifactError == nil {
+		deletedAt = nowString()
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE uploads SET artifacts_deleted_at = ?, artifact_error = ?
+		WHERE id = ? AND status IN ('canceled', 'expired')`, deletedAt, nullableStringPtr(artifactError), uploadID)
+	return err
+}
+
+func (s *Store) DeleteExpiredUploadWithoutJobs(ctx context.Context, uploadID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM uploads WHERE id = ? AND status IN ('canceled', 'expired')
+		AND artifacts_deleted_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM jobs WHERE upload_id = uploads.id)`, uploadID)
+	return err
 }
 
 func nowString() string {

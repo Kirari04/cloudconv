@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"errors"
+	"net"
 	"net/http"
+	"net/mail"
 	"strings"
 	"time"
 
@@ -39,12 +42,26 @@ func (a *Service) SetupNeeded(ctx context.Context) (bool, error) {
 }
 
 func (a *Service) CreateUser(ctx context.Context, email, password, role string) (*store.User, error) {
-	email = strings.TrimSpace(strings.ToLower(email))
-	if email == "" || !strings.Contains(email, "@") {
-		return nil, errors.New("valid email is required")
+	return a.createUser(ctx, email, password, role, a.store.CreateUser)
+}
+
+func (a *Service) CreateFirstAdmin(ctx context.Context, email, password string) (*store.User, error) {
+	return a.createUser(ctx, email, password, "admin", a.store.CreateFirstAdmin)
+}
+
+func NormalizeEmail(email string) (string, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	addr, err := mail.ParseAddress(email)
+	if err != nil || addr.Address != email {
+		return "", errors.New("valid email is required")
 	}
-	if len(password) < 8 {
-		return nil, errors.New("password must be at least 8 characters")
+	return email, nil
+}
+
+func (a *Service) createUser(ctx context.Context, email, password, role string, save func(context.Context, store.User) error) (*store.User, error) {
+	email, err := NormalizeEmail(email)
+	if err != nil {
+		return nil, err
 	}
 	if role != "admin" && role != "user" {
 		return nil, errors.New("role must be admin or user")
@@ -62,13 +79,16 @@ func (a *Service) CreateUser(ctx context.Context, email, password, role string) 
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
-	if err := a.store.CreateUser(ctx, u); err != nil {
+	if err := save(ctx, u); err != nil {
 		return nil, err
 	}
 	return &u, nil
 }
 
 func HashPassword(password string) (string, error) {
+	if len(password) < 8 {
+		return "", errors.New("password must be at least 8 characters")
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return "", err
@@ -76,8 +96,8 @@ func HashPassword(password string) (string, error) {
 	return string(hash), nil
 }
 
-func (a *Service) Login(ctx context.Context, w http.ResponseWriter, r *http.Request, email, password string) (*SessionUser, error) {
-	u, err := a.store.UserByEmail(ctx, email)
+func (a *Service) Login(ctx context.Context, w http.ResponseWriter, r *http.Request, email, password, clientIP string) (*SessionUser, error) {
+	u, err := a.store.UserByEmail(ctx, strings.TrimSpace(email))
 	if err != nil {
 		return nil, errors.New("invalid email or password")
 	}
@@ -97,10 +117,10 @@ func (a *Service) Login(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		CSRFToken: csrf,
 		ExpiresAt: now.Add(14 * 24 * time.Hour),
 		CreatedAt: now,
-		IPAddress: ClientIP(r, false),
+		IPAddress: clientIP,
 		UserAgent: r.UserAgent(),
 	}
-	if err := a.store.CreateSession(ctx, session); err != nil {
+	if err := a.store.CreateSession(ctx, session, u.PasswordHash); err != nil {
 		return nil, err
 	}
 	_ = a.store.MarkLogin(ctx, u.ID)
@@ -111,7 +131,9 @@ func (a *Service) Login(ctx context.Context, w http.ResponseWriter, r *http.Requ
 func (a *Service) Logout(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 	cookie, err := r.Cookie(CookieName)
 	if err == nil && cookie.Value != "" {
-		_ = a.store.DeleteSession(ctx, HashToken(cookie.Value))
+		if err := a.store.DeleteSession(ctx, HashToken(cookie.Value)); err != nil {
+			return err
+		}
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName,
@@ -131,8 +153,11 @@ func (a *Service) Current(ctx context.Context, r *http.Request) (*SessionUser, e
 		return &SessionUser{}, nil
 	}
 	session, user, err := a.store.SessionByTokenHash(ctx, HashToken(cookie.Value))
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return &SessionUser{}, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	if user.Disabled {
 		return &SessionUser{}, nil
@@ -173,16 +198,21 @@ func randomToken(n int) string {
 func ClientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
 		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-			parts := strings.Split(forwarded, ",")
-			return strings.TrimSpace(parts[0])
+			first, _, _ := strings.Cut(forwarded, ",")
+			if ip := net.ParseIP(strings.TrimSpace(first)); ip != nil {
+				return ip.String()
+			}
 		}
-		if realIP := r.Header.Get("X-Real-IP"); realIP != "" {
-			return realIP
+		if ip := net.ParseIP(strings.TrimSpace(r.Header.Get("X-Real-IP"))); ip != nil {
+			return ip.String()
 		}
 	}
-	host := r.RemoteAddr
-	if idx := strings.LastIndex(host, ":"); idx > -1 {
-		return host[:idx]
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
 	}
 	return host
 }
