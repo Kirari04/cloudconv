@@ -51,7 +51,7 @@ func DeleteUploadArtifacts(upload *store.Upload, uploadDir string) Result {
 			result.removeDir(uploadDir, legacyDir, seen)
 		}
 	}
-	if upload.ID != "" {
+	if upload.ID != "" && upload.ID != "legacy" && filepath.Base(upload.ID) == upload.ID {
 		result.removeDir(uploadDir, filepath.Join(uploadDir, upload.ID), seen)
 	}
 	return result
@@ -67,7 +67,7 @@ func (r *Result) removeFile(base, path string, seen map[string]bool) {
 		return
 	}
 	seen[clean] = true
-	if err := os.Remove(clean); err != nil {
+	if err := removeScoped(base, clean, false); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return
 		}
@@ -83,26 +83,41 @@ func (r *Result) removeDir(base, path string, seen map[string]bool) {
 		r.Errors = append(r.Errors, fmt.Sprintf("refused to delete path outside storage: %s", path))
 		return
 	}
-	if filepath.Clean(clean) == filepath.Clean(base) {
-		r.Errors = append(r.Errors, fmt.Sprintf("refused to delete storage root: %s", clean))
-		return
-	}
 	if seen[clean] {
 		return
 	}
 	seen[clean] = true
-	if _, err := os.Stat(clean); err != nil {
+	if err := removeScoped(base, clean, true); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return
 		}
 		r.Errors = append(r.Errors, fmt.Sprintf("%s: %v", clean, err))
 		return
 	}
-	if err := os.RemoveAll(clean); err != nil {
-		r.Errors = append(r.Errors, fmt.Sprintf("%s: %v", clean, err))
-		return
-	}
 	r.Deleted = append(r.Deleted, clean)
+}
+
+func removeScoped(base, path string, recursive bool) error {
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(absBase, path)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(absBase)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if recursive {
+		if _, err := root.Lstat(rel); err != nil {
+			return err
+		}
+		return root.RemoveAll(rel)
+	}
+	return root.Remove(rel)
 }
 
 func cleanScoped(base, path string) (string, bool) {
@@ -139,7 +154,7 @@ func legacyUploadDir(uploadDir, sourcePath string) string {
 		return ""
 	}
 	parts := strings.Split(rel, string(os.PathSeparator))
-	if len(parts) == 0 || parts[0] == "" {
+	if len(parts) < 2 {
 		return ""
 	}
 	return filepath.Join(legacyRoot, parts[0])

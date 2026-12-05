@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,7 +75,12 @@ type ProbeInfo struct {
 	HasVideo     bool   `json:"hasVideo"`
 	HasAudio     bool   `json:"hasAudio"`
 	Duration     string `json:"duration,omitempty"`
+	VideoWidth   int    `json:"-"`
+	VideoHeight  int    `json:"-"`
 }
+
+// InputDescriptor lets FFmpeg inspect a seekable input without using its filename as a format hint.
+const InputDescriptor = "/dev/fd/0"
 
 var (
 	encoderMu       sync.Mutex
@@ -239,7 +244,7 @@ func DefaultPresetDetails() []PresetDetail {
 					Values: Options{MaxHeight: videoHeight},
 				},
 				"gif": {
-					Summary: fmt.Sprintf("Creates a %dpx wide GIF at %d FPS.", gifWidth, gifFPS),
+					Summary: fmt.Sprintf("Creates a GIF up to %dpx wide at %d FPS.", gifWidth, gifFPS),
 					Details: []PresetDetailItem{
 						{Label: "Width", Value: fmt.Sprintf("%dpx", gifWidth)},
 						{Label: "Frame rate", Value: fmt.Sprintf("%d FPS", gifFPS)},
@@ -358,23 +363,42 @@ func ResolveEffectiveCodecs(ctx context.Context, targetFormat string, opts Optio
 		return opts, nil
 	}
 	encoders := runtimeEncoderMap(ctx)
-	videoChoice := ResolveVideoCodec(targetFormat, opts)
-	if videoChoice.ID != "" {
-		encoder, ok := ResolveCodecEncoder(videoChoice, encoders)
-		if !ok {
-			return opts, fmt.Errorf("video codec %s is not available on this server", videoChoice.ID)
-		}
-		opts.EffectiveVideoEncoder = encoder
+	videoChoice, encoder := runtimeCodec(videoCodecMatrix[targetFormat], defaultVideoCodecs[targetFormat], opts.VideoCodec, encoders)
+	if encoder == "" {
+		return opts, fmt.Errorf("video codec %s is not available on this server", videoChoice.ID)
 	}
-	audioChoice := ResolveAudioCodec(targetFormat, opts)
-	if audioChoice.ID != "" {
-		encoder, ok := ResolveCodecEncoder(audioChoice, encoders)
-		if !ok {
-			return opts, fmt.Errorf("audio codec %s is not available on this server", audioChoice.ID)
-		}
-		opts.EffectiveAudioEncoder = encoder
+	opts.EffectiveVideoEncoder = encoder
+	if opts.VideoCodec == "" && videoChoice.ID != defaultVideoCodecs[targetFormat] {
+		opts.VideoCodec = videoChoice.ID
+	}
+
+	audioChoice, encoder := runtimeCodec(audioCodecMatrix[targetFormat], defaultAudioCodecs[targetFormat], opts.AudioCodec, encoders)
+	if encoder == "" {
+		return opts, fmt.Errorf("audio codec %s is not available on this server", audioChoice.ID)
+	}
+	if opts.AudioBitrate != 0 && !audioChoice.SupportsBitrate {
+		return opts, fmt.Errorf("audioBitrate is not valid for %s", audioChoice.ID)
+	}
+	opts.EffectiveAudioEncoder = encoder
+	if opts.AudioCodec == "" && audioChoice.ID != defaultAudioCodecs[targetFormat] {
+		opts.AudioCodec = audioChoice.ID
 	}
 	return opts, nil
+}
+
+func runtimeCodec(choices []CodecChoice, defaultID, selectedID string, encoders map[string]bool) (CodecChoice, string) {
+	choice := resolveCodec(choices, defaultID, selectedID)
+	if encoder, ok := ResolveCodecEncoder(choice, encoders); ok {
+		return choice, encoder
+	}
+	if selectedID == "" {
+		for _, candidate := range choices {
+			if encoder, ok := ResolveCodecEncoder(candidate, encoders); ok {
+				return candidate, encoder
+			}
+		}
+	}
+	return choice, ""
 }
 
 func VideoCodecsFor(format string) []CodecChoice {
@@ -386,14 +410,26 @@ func AudioCodecsFor(format string) []CodecChoice {
 }
 
 func Probe(ctx context.Context, path string) (ProbeInfo, error) {
-	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_entries", "stream=codec_type:format=format_name,duration", "-of", "json", path)
+	file, err := os.Open(path)
+	if err != nil {
+		return ProbeInfo{}, err
+	}
+	defer file.Close()
+	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height,channels:stream_disposition=attached_pic:format=format_name,duration", "-of", "json", InputDescriptor)
+	cmd.Stdin = file
 	out, err := cmd.Output()
 	if err != nil {
 		return ProbeInfo{}, err
 	}
 	var payload struct {
 		Streams []struct {
-			CodecType string `json:"codec_type"`
+			CodecType   string `json:"codec_type"`
+			Width       int    `json:"width"`
+			Height      int    `json:"height"`
+			Channels    int    `json:"channels"`
+			Disposition struct {
+				AttachedPicture int `json:"attached_pic"`
+			} `json:"disposition"`
 		} `json:"streams"`
 		Format struct {
 			FormatName string `json:"format_name"`
@@ -410,14 +446,16 @@ func Probe(ctx context.Context, path string) (ProbeInfo, error) {
 	for _, stream := range payload.Streams {
 		switch stream.CodecType {
 		case "video":
-			info.HasVideo = true
+			if !info.HasVideo && stream.Disposition.AttachedPicture == 0 && stream.Width > 0 && stream.Height > 0 {
+				info.HasVideo = true
+				info.VideoWidth, info.VideoHeight = stream.Width, stream.Height
+			}
 		case "audio":
-			info.HasAudio = true
+			info.HasAudio = info.HasAudio || stream.Channels > 0
 		}
 	}
-	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
 	switch {
-	case isImageExt(ext) && ext != "gif":
+	case info.HasVideo && isStillImageFormat(payload.Format.FormatName):
 		info.MediaType = "image"
 	case info.HasVideo:
 		info.MediaType = "video"
@@ -430,6 +468,10 @@ func Probe(ctx context.Context, path string) (ProbeInfo, error) {
 }
 
 func Validate(sourceType, targetFormat, preset string, opts Options) error {
+	return ValidateContext(context.Background(), sourceType, targetFormat, preset, opts)
+}
+
+func ValidateContext(ctx context.Context, sourceType, targetFormat, preset string, opts Options) error {
 	targetFormat = strings.ToLower(targetFormat)
 	opts.VideoCodec = normalizeCodecID(opts.VideoCodec)
 	opts.AudioCodec = normalizeCodecID(opts.AudioCodec)
@@ -511,7 +553,7 @@ func Validate(sourceType, targetFormat, preset string, opts Options) error {
 		if !isVideoContainer(targetFormat) && (opts.VideoCodec != "" || opts.AudioCodec != "") {
 			return fmt.Errorf("codec options are not valid for %s output", targetFormat)
 		}
-		encoders := runtimeEncoderMap(context.Background())
+		encoders := runtimeEncoderMap(ctx)
 		if opts.VideoCodec != "" {
 			choice, ok := codecByID(videoCodecMatrix[targetFormat], opts.VideoCodec)
 			if !ok {
@@ -648,9 +690,9 @@ func LegacyOptions(values map[string]string) (format, preset string, opts Option
 	return
 }
 
-func isImageExt(ext string) bool {
-	switch ext {
-	case "jpg", "jpeg", "png", "webp", "bmp", "tiff":
+func isStillImageFormat(format string) bool {
+	switch format {
+	case "image2", "jpeg_pipe", "png_pipe", "webp_pipe", "bmp_pipe", "tiff_pipe":
 		return true
 	default:
 		return false
@@ -690,6 +732,7 @@ func availableCodecChoices(choices []CodecChoice, encoders map[string]bool) []Co
 			continue
 		}
 		choice.Encoder = encoder
+		choice.EncoderChoices = cloneStrings(choice.EncoderChoices)
 		choice.Available = true
 		out = append(out, choice)
 	}
@@ -709,6 +752,7 @@ func codecByID(choices []CodecChoice, id string) (CodecChoice, bool) {
 	id = normalizeCodecID(id)
 	for _, choice := range choices {
 		if choice.ID == id {
+			choice.EncoderChoices = cloneStrings(choice.EncoderChoices)
 			return choice, true
 		}
 	}
@@ -753,7 +797,7 @@ func fallbackAutoEncoders() map[string]bool {
 
 func runtimeEncoderMap(ctx context.Context) map[string]bool {
 	encoders, err := AvailableEncoders(ctx)
-	if err != nil || len(encoders) == 0 {
+	if err != nil {
 		return fallbackAutoEncoders()
 	}
 	return encoders
@@ -780,6 +824,9 @@ func cloneEncoderMap(in map[string]bool) map[string]bool {
 func cloneCodecChoices(in []CodecChoice) []CodecChoice {
 	out := make([]CodecChoice, len(in))
 	copy(out, in)
+	for i := range out {
+		out[i].EncoderChoices = cloneStrings(out[i].EncoderChoices)
+	}
 	return out
 }
 

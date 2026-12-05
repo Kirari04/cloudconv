@@ -59,7 +59,11 @@ func newTestApp(t *testing.T) *testApp {
 	authSvc := auth.New(st, false)
 	uploadSvc := uploads.New(cfg, st)
 	jobSvc := jobs.New(cfg, st)
-	jobSvc.Start(ctx)
+	if err := jobSvc.Start(ctx); err != nil {
+		cancel()
+		st.Close()
+		t.Fatalf("start workers: %v", err)
+	}
 	srv := apphttp.New(cfg, st, authSvc, uploadSvc, jobSvc)
 	jar, err := cookiejar.New(nil)
 	if err != nil {
@@ -75,6 +79,7 @@ func newTestApp(t *testing.T) *testApp {
 	t.Cleanup(func() {
 		app.server.Close()
 		cancel()
+		jobSvc.Wait()
 		st.Close()
 	})
 	return app
@@ -141,6 +146,51 @@ func TestSetupLoginSettingsAndPublicAccessGate(t *testing.T) {
 	resp.Body.Close()
 }
 
+func TestConcurrentSetupCreatesOneAdmin(t *testing.T) {
+	app := newTestApp(t)
+	results := make(chan *http.Response, 2)
+	for _, email := range []string{"first@example.com", "second@example.com"} {
+		go func() {
+			body := strings.NewReader(`{"email":"` + email + `","password":"password123","setupToken":"test-setup-token"}`)
+			resp, err := app.client.Post(app.server.URL+"/api/setup", "application/json", body)
+			if err != nil {
+				t.Error(err)
+			}
+			results <- resp
+		}()
+	}
+	statuses := make(map[int]int)
+	for range 2 {
+		if resp := <-results; resp != nil {
+			statuses[resp.StatusCode]++
+			resp.Body.Close()
+		}
+	}
+	if statuses[http.StatusCreated] != 1 || statuses[http.StatusConflict] != 1 {
+		t.Fatalf("expected one successful setup, got %v", statuses)
+	}
+}
+
+func TestInvalidSettingsLeaveExistingValuesIntact(t *testing.T) {
+	app := newTestApp(t)
+	csrf, _ := setupAdmin(t, app)
+	resp := app.doJSON(t, "PATCH", "/api/admin/settings", map[string]any{
+		"settings": map[string]string{
+			"public_uploads_enabled": "false",
+			"chunk_size_bytes":       "0",
+		},
+	}, csrf)
+	assertStatus(t, resp, http.StatusBadRequest)
+	resp.Body.Close()
+	settings, err := app.store.Settings(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings["public_uploads_enabled"] != "true" || settings["chunk_size_bytes"] != "1024" {
+		t.Fatalf("invalid update changed settings: %#v", settings)
+	}
+}
+
 func TestInactiveUploadSessionsDoNotBlockActiveLimit(t *testing.T) {
 	app := newTestApp(t)
 	ctx := context.Background()
@@ -188,6 +238,33 @@ func TestInactiveUploadSessionsDoNotBlockActiveLimit(t *testing.T) {
 		t.Fatalf("expected active upload limit to still block fresh sessions, got %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	resp.Body.Close()
+}
+
+func TestUploadLimitIgnoresUntrustedForwardingHeaders(t *testing.T) {
+	app := newTestApp(t)
+	if err := app.store.UpdateSettings(context.Background(), map[string]string{"max_active_uploads_per_ip": "1"}); err != nil {
+		t.Fatal(err)
+	}
+	start := func(forwarded string) *http.Response {
+		req, err := http.NewRequest("POST", app.server.URL+"/api/uploads", strings.NewReader(`{"filename":"sample.png","size":10,"mime":"image/png"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Forwarded-For", forwarded)
+		resp, err := app.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	first := start("192.0.2.1")
+	assertStatus(t, first, http.StatusCreated)
+	first.Body.Close()
+	second := start("192.0.2.2")
+	defer second.Body.Close()
+	if second.StatusCode < 400 || !strings.Contains(app.decodeJSON(t, second)["error"].(string), "too many active uploads") {
+		t.Fatalf("expected the active upload limit to apply, got %d", second.StatusCode)
+	}
 }
 
 func TestAuthenticatedChunkUploadUsesCSRF(t *testing.T) {
@@ -288,6 +365,10 @@ func TestConfigExposesAvailableContainerCodecs(t *testing.T) {
 			app := newTestApp(t)
 
 			config := app.decodeJSON(t, app.doJSON(t, "GET", "/api/config", nil, ""))
+			public := config["settings"].(map[string]any)
+			if public["max_active_uploads_per_ip"] != "2" || public["finished_file_retention_hours"] != "24" {
+				t.Fatalf("converter pacing settings are not public: %#v", public)
+			}
 			catalog := config["catalog"].(map[string]any)
 			presetDetails := catalog["presetDetails"].([]any)
 			if len(presetDetails) != 3 {
@@ -449,6 +530,9 @@ func TestChunkedUploadConversionAndDownload(t *testing.T) {
 		t.Fatalf("expected finished job, got %#v", final)
 	}
 	downloadURL := final["downloadUrl"].(string)
+	if expiresAt, ok := final["expiresAt"].(string); !ok || expiresAt == "" || final["expired"] != nil {
+		t.Fatalf("finished job should report when its download expires: %#v", final)
+	}
 	resp, err := app.client.Get(app.server.URL + downloadURL)
 	if err != nil {
 		t.Fatalf("download: %v", err)
@@ -476,6 +560,32 @@ func TestLegacyMultipartEndpointStillQueuesJob(t *testing.T) {
 	if final["status"] != "finished" {
 		t.Fatalf("expected finished legacy job, got %#v", final)
 	}
+	repeat := multipartRequest(t, app.server.URL+"/api/uploads/"+legacyID, "testdata/test5.png", "imageFile", map[string]string{"format": "jpg"})
+	resp, err = app.client.Do(repeat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStatus(t, resp, http.StatusConflict)
+	resp.Body.Close()
+}
+
+func TestLegacyUploadRespectsAccountGate(t *testing.T) {
+	app := newTestApp(t)
+	init := app.decodeJSON(t, app.doJSON(t, "POST", "/api/uploads/initiate", nil, ""))
+	legacyID := init["uploadId"].(string)
+	if err := app.store.UpdateSettings(context.Background(), map[string]string{"public_uploads_enabled": "false"}); err != nil {
+		t.Fatal(err)
+	}
+	resp := app.doJSON(t, "POST", "/api/uploads/initiate", nil, "")
+	assertStatus(t, resp, http.StatusUnauthorized)
+	resp.Body.Close()
+	req := multipartRequest(t, app.server.URL+"/api/uploads/"+legacyID, "testdata/test5.png", "imageFile", map[string]string{"format": "jpg"})
+	resp, err := app.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStatus(t, resp, http.StatusUnauthorized)
+	resp.Body.Close()
 }
 
 func TestAdminCanCancelUploadAndArtifacts(t *testing.T) {
@@ -682,46 +792,95 @@ func TestAdminUserSelfLockoutProtections(t *testing.T) {
 	resp.Body.Close()
 }
 
+func TestPasswordResetRejectsMalformedRequestsAndRevokesSessions(t *testing.T) {
+	app := newTestApp(t)
+	csrf, _ := setupAdmin(t, app)
+	account := map[string]any{"email": "user@example.com", "password": "original-password", "role": "user"}
+	created := app.decodeJSON(t, app.doJSON(t, "POST", "/api/admin/users", account, csrf))
+	userID := created["user"].(map[string]any)["id"].(string)
+	userJar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := *app
+	user.client = &http.Client{Jar: userJar}
+	credentials := map[string]any{"email": account["email"], "password": account["password"]}
+	resp := user.doJSON(t, "POST", "/api/auth/login", credentials, "")
+	assertStatus(t, resp, http.StatusOK)
+	resp.Body.Close()
+
+	path := "/api/admin/users/" + userID + "/reset-password"
+	req, err := http.NewRequest("POST", app.server.URL+path, strings.NewReader(`{"password":"new-password"} {}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-CSRF-Token", csrf)
+	resp, err = app.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStatus(t, resp, http.StatusBadRequest)
+	resp.Body.Close()
+	session := user.decodeJSON(t, user.doJSON(t, "GET", "/api/auth/session", nil, ""))
+	if session["user"] == nil {
+		t.Fatal("malformed reset invalidated the active session")
+	}
+
+	resp = app.doJSON(t, "POST", path, map[string]any{"password": "new-password"}, csrf)
+	assertStatus(t, resp, http.StatusOK)
+	resp.Body.Close()
+	session = user.decodeJSON(t, user.doJSON(t, "GET", "/api/auth/session", nil, ""))
+	if session["user"] != nil {
+		t.Fatal("session stayed active after password reset")
+	}
+	resp = user.doJSON(t, "POST", "/api/auth/login", credentials, "")
+	assertStatus(t, resp, http.StatusUnauthorized)
+	resp.Body.Close()
+}
+
 func TestPublicJobStatusHidesConverterDetails(t *testing.T) {
 	app := newTestApp(t)
 	csrf, _ := setupAdmin(t, app)
 	ctx := context.Background()
 	now := time.Now().UTC()
+	token, tokenHash := auth.NewAnonymousToken()
 	upload := store.Upload{
-		ID:               "failed-upload-test",
-		OriginalFilename: "bad-video.mp4",
-		SizeBytes:        10,
-		BytesReceived:    10,
-		ChunkSizeBytes:   10,
-		ChunkCount:       1,
-		Status:           "complete",
-		IPAddress:        "127.0.0.1",
-		UserAgent:        "test",
-		CreatedAt:        now,
-		UpdatedAt:        now,
-		ExpiresAt:        now.Add(time.Hour),
+		ID:                 "failed-upload-test",
+		AnonymousTokenHash: &tokenHash,
+		OriginalFilename:   "bad-video.mp4",
+		SizeBytes:          10,
+		BytesReceived:      10,
+		ChunkSizeBytes:     10,
+		ChunkCount:         1,
+		Status:             "complete",
+		IPAddress:          "127.0.0.1",
+		UserAgent:          "test",
+		CreatedAt:          now,
+		UpdatedAt:          now,
+		ExpiresAt:          now.Add(time.Hour),
 	}
 	if err := app.store.CreateUpload(ctx, upload); err != nil {
 		t.Fatalf("create upload: %v", err)
 	}
 	details := "conversion failed: ffmpeg exited with exit code 1: private codec details"
 	job := store.Job{
-		ID:           "failed-job-test",
-		UploadID:     upload.ID,
-		Status:       "error",
-		TargetFormat: "mp4",
-		Preset:       "balanced",
-		OptionsJSON:  "{}",
-		ErrorMessage: &details,
-		FinishedAt:   &now,
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ID:                 "failed-job-test",
+		AnonymousTokenHash: &tokenHash,
+		UploadID:           upload.ID,
+		Status:             "error",
+		TargetFormat:       "mp4",
+		Preset:             "balanced",
+		OptionsJSON:        "{}",
+		ErrorMessage:       &details,
+		FinishedAt:         &now,
+		CreatedAt:          now,
+		UpdatedAt:          now,
 	}
 	if err := app.store.CreateJob(ctx, job); err != nil {
 		t.Fatalf("create job: %v", err)
 	}
 
-	public := app.decodeJSON(t, app.doJSON(t, "GET", "/api/jobs/"+job.ID, nil, csrf))
+	public := app.decodeJSON(t, app.doJSON(t, "GET", "/api/jobs/"+job.ID+"?token="+token, nil, ""))
 	if public["error"] != "Conversion failed." {
 		t.Fatalf("expected sanitized public error, got %#v", public["error"])
 	}

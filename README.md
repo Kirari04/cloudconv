@@ -85,4 +85,10 @@ npm run build
 go test ./...
 ```
 
-The default Go tests include small FFmpeg smoke conversions through both the resumable upload API and the legacy multipart API.
+The Go tests include real FFmpeg conversions through both upload APIs. The job tests also cover every advertised output from its supported media types, all container and codec combinations available on the installed FFmpeg build, and the SVT-AV1, rav1e, and libaom encoder paths when installed. FFprobe verifies the output containers, codecs, and decodable streams.
+
+Run the expanded matrix to use each generated file format as a source for every compatible output format:
+
+```bash
+CLOUDCONV_FULL_FORMAT_MATRIX=1 go test ./internal/jobs -count=1
+```

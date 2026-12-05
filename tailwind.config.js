@@ -1,27 +1,39 @@
+const token = (name) => `rgb(var(--${name}) / <alpha-value>)`;
+
 export default {
   content: ['./web/index.html', './web/src/**/*.ts'],
   theme: {
     extend: {
       colors: {
-        brand: {
-          50: '#f0f4ff',
-          100: '#e1e9fe',
-          200: '#c7d7fe',
-          300: '#a3bcfe',
-          400: '#7a96fd',
-          500: '#536dfa',
-          600: '#394df1',
-          700: '#2b39db',
-          800: '#2630b1',
-          900: '#242d8c',
-          950: '#161a52',
-        },
+        canvas: token('canvas'),
+        surface: token('surface'),
+        sunken: token('sunken'),
+        line: token('line'),
+        'line-strong': token('line-strong'),
+        ink: token('ink'),
+        muted: token('muted'),
+        faint: token('faint'),
+        signal: token('signal'),
+        'signal-soft': token('signal-soft'),
+        'signal-ink': token('signal-ink'),
+        ok: token('ok'),
+        'ok-soft': token('ok-soft'),
+        warn: token('warn'),
+        'warn-soft': token('warn-soft'),
+        danger: token('danger'),
+        'danger-soft': token('danger-soft'),
+        'on-ink': token('on-ink')
       },
       fontFamily: {
-        sans: ['"Inter"', 'ui-sans-serif', 'system-ui', 'sans-serif']
+        sans: ['"Geist"', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+        mono: ['"Geist Mono"', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'monospace']
+      },
+      borderRadius: {
+        card: '14px'
       },
       boxShadow: {
-        'soft': '0 2px 15px -3px rgba(0, 0, 0, 0.07), 0 10px 20px -2px rgba(0, 0, 0, 0.04)',
+        lift: '0 1px 0 rgb(var(--shadow) / 0.04), 0 8px 24px -12px rgb(var(--shadow) / 0.18)',
+        pop: '0 24px 64px -24px rgb(var(--shadow) / 0.45)'
       }
     }
   },

@@ -1,18 +1,22 @@
 package http
 
 import (
+	"bytes"
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
+	"math"
+	"mime"
 	"mime/multipart"
 	stdhttp "net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -28,17 +32,23 @@ import (
 )
 
 type Server struct {
-	cfg        config.Config
-	store      *store.Store
-	auth       *auth.Service
-	uploads    *uploads.Service
-	jobs       *jobs.Service
-	legacyJobs map[string]legacyJob
+	cfg           config.Config
+	store         *store.Store
+	auth          *auth.Service
+	uploads       *uploads.Service
+	jobs          *jobs.Service
+	legacyMu      sync.Mutex
+	legacyJobs    map[string]legacyJob
+	legacySweepAt time.Time
+	usersMu       sync.Mutex
 }
 
 type legacyJob struct {
-	JobID string
-	Token string
+	jobID     string
+	token     string
+	ownerID   string
+	expiresAt time.Time
+	busy      bool
 }
 
 type contextKey string
@@ -59,7 +69,6 @@ func New(cfg config.Config, st *store.Store, authSvc *auth.Service, uploadSvc *u
 func (s *Server) Routes() stdhttp.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
 	r.Use(s.sessionMiddleware)
 	r.Use(s.csrfMiddleware)
@@ -112,7 +121,11 @@ func redirectHome(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 
 func (s *Server) sessionMiddleware(next stdhttp.Handler) stdhttp.Handler {
 	return stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
-		current, _ := s.auth.Current(r.Context(), r)
+		current, err := s.auth.Current(r.Context(), r)
+		if err != nil {
+			writeError(w, 500, "could not load session")
+			return
+		}
 		ctx := context.WithValue(r.Context(), sessionKey, current)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -164,11 +177,18 @@ func (s *Server) configHandler(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		writeError(w, 500, "could not load settings")
 		return
 	}
-	setupNeeded, _ := s.auth.SetupNeeded(r.Context())
+	setupNeeded, err := s.auth.SetupNeeded(r.Context())
+	if err != nil {
+		writeError(w, 500, "could not check setup state")
+		return
+	}
 	public := map[string]string{
 		"public_uploads_enabled": settings["public_uploads_enabled"],
 		"max_upload_bytes":       settings["max_upload_bytes"],
 		"chunk_size_bytes":       settings["chunk_size_bytes"],
+		// The converter paces itself to these instead of discovering limits by failing.
+		"max_active_uploads_per_ip":     settings["max_active_uploads_per_ip"],
+		"finished_file_retention_hours": settings["finished_file_retention_hours"],
 	}
 	writeJSON(w, 200, map[string]any{
 		"catalog":     media.RuntimeCatalog(r.Context()),
@@ -200,11 +220,15 @@ func (s *Server) setupHandler(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 	if body.SetupToken == "" {
 		body.SetupToken = r.Header.Get("X-Setup-Token")
 	}
-	if body.SetupToken != s.cfg.SetupToken {
+	if s.cfg.SetupToken == "" || subtle.ConstantTimeCompare([]byte(body.SetupToken), []byte(s.cfg.SetupToken)) != 1 {
 		writeError(w, 403, "invalid setup token")
 		return
 	}
-	user, err := s.auth.CreateUser(r.Context(), body.Email, body.Password, "admin")
+	user, err := s.auth.CreateFirstAdmin(r.Context(), body.Email, body.Password)
+	if errors.Is(err, store.ErrSetupCompleted) {
+		writeError(w, 409, "setup has already been completed")
+		return
+	}
 	if err != nil {
 		writeError(w, 400, err.Error())
 		return
@@ -222,7 +246,7 @@ func (s *Server) loginHandler(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		writeError(w, 400, err.Error())
 		return
 	}
-	session, err := s.auth.Login(r.Context(), w, r, body.Email, body.Password)
+	session, err := s.auth.Login(r.Context(), w, r, body.Email, body.Password, auth.ClientIP(r, s.cfg.TrustProxy))
 	if err != nil {
 		writeError(w, 401, err.Error())
 		return
@@ -232,7 +256,10 @@ func (s *Server) loginHandler(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 }
 
 func (s *Server) logoutHandler(w stdhttp.ResponseWriter, r *stdhttp.Request) {
-	_ = s.auth.Logout(r.Context(), w, r)
+	if err := s.auth.Logout(r.Context(), w, r); err != nil {
+		writeError(w, 500, "could not end session")
+		return
+	}
 	writeJSON(w, 200, map[string]string{"status": "ok"})
 }
 
@@ -338,7 +365,8 @@ func (s *Server) downloadHandler(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		return
 	}
 	downloadName := strings.TrimSuffix(filepath.Base(upload.OriginalFilename), filepath.Ext(upload.OriginalFilename)) + "." + media.ExtensionFor(job.TargetFormat)
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", sanitizeDownloadName(downloadName)))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": sanitizeDownloadName(downloadName)}))
 	stdhttp.ServeFile(w, r, *job.OutputPath)
 }
 
@@ -361,37 +389,115 @@ func (s *Server) authorizeJobRequest(w stdhttp.ResponseWriter, r *stdhttp.Reques
 		}
 		return job, token, true
 	}
-	if job.AnonymousTokenHash != nil {
-		if token == "" {
-			writeError(w, 401, "job token is required")
-			return nil, "", false
-		}
-		if auth.HashToken(token) != *job.AnonymousTokenHash {
-			writeError(w, 403, "invalid job token")
-			return nil, "", false
-		}
+	if job.AnonymousTokenHash == nil {
+		writeError(w, 403, "job is not accessible")
+		return nil, "", false
+	}
+	if token == "" {
+		writeError(w, 401, "job token is required")
+		return nil, "", false
+	}
+	if subtle.ConstantTimeCompare([]byte(auth.HashToken(token)), []byte(*job.AnonymousTokenHash)) != 1 {
+		writeError(w, 403, "invalid job token")
+		return nil, "", false
 	}
 	return job, token, true
 }
 
 func (s *Server) legacyInitiateHandler(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+	user := currentSession(r).User
+	if !s.canStartLegacyUpload(w, r, user) {
+		return
+	}
 	id := uuid.NewString()
-	s.legacyJobs[id] = legacyJob{}
+	now := time.Now()
+	s.legacyMu.Lock()
+	if !now.Before(s.legacySweepAt) {
+		for id, session := range s.legacyJobs {
+			if !session.busy && now.After(session.expiresAt) {
+				delete(s.legacyJobs, id)
+			}
+		}
+		s.legacySweepAt = now.Add(time.Minute)
+	}
+	s.legacyJobs[id] = legacyJob{ownerID: userID(user), expiresAt: now.Add(24 * time.Hour)}
+	s.legacyMu.Unlock()
 	writeJSON(w, 201, map[string]string{"uploadId": id})
+}
+
+func userID(user *store.User) string {
+	if user != nil {
+		return user.ID
+	}
+	return ""
+}
+
+func (s *Server) canStartLegacyUpload(w stdhttp.ResponseWriter, r *stdhttp.Request, user *store.User) bool {
+	if user != nil {
+		return true
+	}
+	enabled, err := s.store.SettingBool(r.Context(), "public_uploads_enabled")
+	if err != nil {
+		writeError(w, 500, "could not check upload access")
+		return false
+	}
+	if !enabled {
+		writeError(w, 401, "login is required to upload files")
+		return false
+	}
+	return true
 }
 
 func (s *Server) legacyUploadHandler(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 	legacyID := chi.URLParam(r, "uploadId")
-	if _, ok := s.legacyJobs[legacyID]; !ok {
-		writeError(w, 404, "invalid upload session")
+	user := currentSession(r).User
+	if !s.canStartLegacyUpload(w, r, user) {
 		return
 	}
-	maxUpload, _ := s.store.SettingInt64(r.Context(), "max_upload_bytes")
-	r.Body = stdhttp.MaxBytesReader(w, r.Body, maxUpload)
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	s.legacyMu.Lock()
+	session, ok := s.legacyJobs[legacyID]
+	switch {
+	case !ok || (!session.busy && time.Now().After(session.expiresAt)):
+		s.legacyMu.Unlock()
+		writeError(w, 404, "invalid upload session")
+		return
+	case session.ownerID != userID(user):
+		s.legacyMu.Unlock()
+		writeError(w, 403, "upload is not accessible")
+		return
+	case session.busy || session.jobID != "":
+		s.legacyMu.Unlock()
+		writeError(w, 409, "upload session has already been submitted")
+		return
+	}
+	session.busy = true
+	s.legacyJobs[legacyID] = session
+	s.legacyMu.Unlock()
+	defer func() {
+		s.legacyMu.Lock()
+		session.busy = false
+		s.legacyJobs[legacyID] = session
+		s.legacyMu.Unlock()
+	}()
+
+	maxUpload, err := s.store.SettingInt64(r.Context(), "max_upload_bytes")
+	if err != nil || maxUpload < 1 {
+		writeError(w, 500, "could not load the upload size limit")
+		return
+	}
+	const formOverhead = 1 << 20
+	requestLimit := min(maxUpload, math.MaxInt64-formOverhead) + formOverhead
+	r.Body = stdhttp.MaxBytesReader(w, r.Body, requestLimit)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		var tooLarge *stdhttp.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, 413, "file exceeds the upload size limit")
+			return
+		}
 		writeError(w, 400, "could not parse multipart form")
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 	formValues := make(map[string]string)
 	for key, values := range r.MultipartForm.Value {
 		if len(values) > 0 {
@@ -409,13 +515,36 @@ func (s *Server) legacyUploadHandler(w stdhttp.ResponseWriter, r *stdhttp.Reques
 		return
 	}
 	defer file.Close()
-	plain, hash := auth.NewAnonymousToken()
-	tokenHash := &hash
-	legacyDir := filepath.Join(s.cfg.UploadDir, "legacy", legacyID)
-	if err := os.MkdirAll(legacyDir, 0755); err != nil {
+	if header.Size < 1 {
+		writeError(w, 400, "file is empty")
+		return
+	}
+	if header.Size > maxUpload {
+		writeError(w, 413, "file exceeds the upload size limit")
+		return
+	}
+	var tokenHash *string
+	var plain string
+	if user == nil {
+		token, hash := auth.NewAnonymousToken()
+		plain, tokenHash = token, &hash
+	}
+	legacyRoot := filepath.Join(s.cfg.UploadDir, "legacy")
+	if err := os.MkdirAll(legacyRoot, 0755); err != nil {
 		writeError(w, 500, "could not prepare upload directory")
 		return
 	}
+	legacyDir, err := os.MkdirTemp(legacyRoot, legacyID+"-")
+	if err != nil {
+		writeError(w, 500, "could not prepare upload directory")
+		return
+	}
+	recorded := false
+	defer func() {
+		if !recorded {
+			_ = os.RemoveAll(legacyDir)
+		}
+	}()
 	sourcePath := filepath.Join(legacyDir, "source"+filepath.Ext(header.Filename))
 	dst, err := os.Create(sourcePath)
 	if err != nil {
@@ -433,36 +562,49 @@ func (s *Server) legacyUploadHandler(w stdhttp.ResponseWriter, r *stdhttp.Reques
 		writeError(w, 400, "unsupported media file")
 		return
 	}
-	if err := media.Validate(info.MediaType, format, preset, opts); err != nil {
+	if err := media.ValidateContext(r.Context(), info.MediaType, format, preset, media.ApplyPreset(format, preset, opts)); err != nil {
 		writeError(w, 400, err.Error())
 		return
 	}
-	upload, err := s.uploads.CreateCompletedUpload(r.Context(), header.Filename, sourcePath, size, nil, tokenHash, auth.ClientIP(r, s.cfg.TrustProxy), r.UserAgent(), info)
+	upload, err := s.uploads.CreateCompletedUpload(r.Context(), header.Filename, sourcePath, size, user, tokenHash, auth.ClientIP(r, s.cfg.TrustProxy), r.UserAgent(), info)
 	if err != nil {
-		writeError(w, 500, "could not create upload")
+		writeError(w, statusForError(err), err.Error())
 		return
 	}
+	recorded = true
 	job, _, err := s.jobs.Create(r.Context(), upload, format, preset, opts)
 	if err != nil {
-		writeError(w, 400, err.Error())
+		writeError(w, statusForError(err), err.Error())
 		return
 	}
-	s.legacyJobs[legacyID] = legacyJob{JobID: job.ID, Token: plain}
+	session.jobID, session.token = job.ID, plain
+	retention, err := s.store.SettingInt64(r.Context(), "finished_file_retention_hours")
+	if err != nil || retention < 1 || retention > math.MaxInt64/int64(time.Hour) {
+		retention = 24
+	}
+	session.expiresAt = time.Now().Add(max(24*time.Hour, time.Duration(retention)*time.Hour))
 	writeJSON(w, 200, map[string]string{"message": "Upload complete, conversion is queued."})
 }
 
 func (s *Server) legacyStatusHandler(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+	s.legacyMu.Lock()
 	legacy, ok := s.legacyJobs[chi.URLParam(r, "uploadId")]
-	if !ok || legacy.JobID == "" {
+	s.legacyMu.Unlock()
+	if !ok || legacy.jobID == "" || time.Now().After(legacy.expiresAt) {
 		writeError(w, 404, "job not found")
 		return
 	}
-	job, err := s.store.JobByID(r.Context(), legacy.JobID)
+	current := currentSession(r)
+	if legacy.ownerID != "" && legacy.ownerID != userID(current.User) {
+		writeError(w, 403, "job is not accessible")
+		return
+	}
+	job, err := s.store.JobByID(r.Context(), legacy.jobID)
 	if err != nil {
 		writeError(w, 404, "job not found")
 		return
 	}
-	resp := s.jobs.JobResponse(r.Context(), job, legacy.Token)
+	resp := s.jobs.JobResponse(r.Context(), job, legacy.token)
 	resp["originalFilename"] = ""
 	resp["targetFormat"] = job.TargetFormat
 	writeJSON(w, 200, resp)
@@ -675,7 +817,12 @@ func (s *Server) adminPatchUserHandler(w stdhttp.ResponseWriter, r *stdhttp.Requ
 	}
 	fields := map[string]any{}
 	if body.Email != nil {
-		fields["email"] = *body.Email
+		email, err := auth.NormalizeEmail(*body.Email)
+		if err != nil {
+			writeError(w, 400, err.Error())
+			return
+		}
+		fields["email"] = email
 	}
 	if body.Role != nil {
 		fields["role"] = *body.Role
@@ -685,6 +832,8 @@ func (s *Server) adminPatchUserHandler(w stdhttp.ResponseWriter, r *stdhttp.Requ
 	}
 	targetID := chi.URLParam(r, "userId")
 	current := currentSession(r)
+	s.usersMu.Lock()
+	defer s.usersMu.Unlock()
 	if err := s.validateUserChange(r.Context(), current.User.ID, targetID, body.Role, body.Disabled, false); err != nil {
 		writeError(w, statusForError(err), err.Error())
 		return
@@ -712,7 +861,17 @@ func (s *Server) adminResetPasswordHandler(w stdhttp.ResponseWriter, r *stdhttp.
 	var body struct {
 		Password string `json:"password"`
 	}
-	_ = readJSON(r, &body)
+	if err := readOptionalJSON(r, &body); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	s.usersMu.Lock()
+	defer s.usersMu.Unlock()
+	current := currentSession(r)
+	if err := s.validateAdmin(r.Context(), current.User.ID); err != nil {
+		writeError(w, statusForError(err), err.Error())
+		return
+	}
 	targetID := chi.URLParam(r, "userId")
 	if _, err := s.store.UserByID(r.Context(), targetID); err != nil {
 		writeError(w, 404, "user not found")
@@ -720,18 +879,17 @@ func (s *Server) adminResetPasswordHandler(w stdhttp.ResponseWriter, r *stdhttp.
 	}
 	generated := body.Password == ""
 	if body.Password == "" {
-		body.Password = uuid.NewString()[:12] + "Aa1!"
+		body.Password, _ = auth.NewAnonymousToken()
 	}
 	hash, err := auth.HashPassword(body.Password)
 	if err != nil {
 		writeError(w, 400, err.Error())
 		return
 	}
-	if err := s.store.UpdateUser(r.Context(), targetID, map[string]any{"password_hash": hash}); err != nil {
-		writeError(w, 400, err.Error())
+	if err := s.store.ResetUserPassword(r.Context(), targetID, hash); err != nil {
+		writeError(w, 500, "could not reset password")
 		return
 	}
-	current := currentSession(r)
 	_ = s.store.AddEvent(r.Context(), store.Event{Level: "info", Kind: "user.password_reset", ActorUserID: &current.User.ID, Message: "user password reset", MetadataJSON: metadataJSON(map[string]any{"userId": targetID, "generated": generated}), CreatedAt: time.Now().UTC()})
 	writeJSON(w, 200, map[string]string{"password": body.Password})
 }
@@ -739,6 +897,8 @@ func (s *Server) adminResetPasswordHandler(w stdhttp.ResponseWriter, r *stdhttp.
 func (s *Server) adminDeleteUserHandler(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 	targetID := chi.URLParam(r, "userId")
 	current := currentSession(r)
+	s.usersMu.Lock()
+	defer s.usersMu.Unlock()
 	target, err := s.store.UserByID(r.Context(), targetID)
 	if err != nil {
 		writeError(w, 404, "user not found")
@@ -757,9 +917,17 @@ func (s *Server) adminDeleteUserHandler(w stdhttp.ResponseWriter, r *stdhttp.Req
 }
 
 func (s *Server) spaHandler(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+	if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+		writeError(w, 404, "API endpoint not found")
+		return
+	}
 	path := filepath.Join("web", "dist", strings.TrimPrefix(filepath.Clean(r.URL.Path), "/"))
 	if info, err := os.Stat(path); err == nil && !info.IsDir() {
 		stdhttp.ServeFile(w, r, path)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/assets/") {
+		stdhttp.NotFound(w, r)
 		return
 	}
 	indexPath := filepath.Join("web", "dist", "index.html")
@@ -773,6 +941,9 @@ func (s *Server) spaHandler(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 }
 
 func (s *Server) validateUserChange(ctx context.Context, actorID, targetID string, nextRole *string, nextDisabled *bool, deleting bool) error {
+	if err := s.validateAdmin(ctx, actorID); err != nil {
+		return err
+	}
 	target, err := s.store.UserByID(ctx, targetID)
 	if err != nil {
 		return err
@@ -804,32 +975,55 @@ func (s *Server) validateUserChange(ctx context.Context, actorID, targetID strin
 	return nil
 }
 
+var errAdminRequired = errors.New("admin access required")
+
+func (s *Server) validateAdmin(ctx context.Context, actorID string) error {
+	actor, err := s.store.UserByID(ctx, actorID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (actor.Disabled || actor.Role != "admin")) {
+		return errAdminRequired
+	}
+	return err
+}
+
 func readJSON(r *stdhttp.Request, dest any) error {
+	return decodeJSONBody(r, dest, false)
+}
+
+func readOptionalJSON(r *stdhttp.Request, dest any) error {
+	return decodeJSONBody(r, dest, true)
+}
+
+func decodeJSONBody(r *stdhttp.Request, dest any, optional bool) error {
 	defer r.Body.Close()
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 2<<20))
+	const limit = 2 << 20
+	data, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > limit {
+		return errors.New("JSON body is too large")
+	}
+	data = bytes.TrimSpace(data)
+	if optional && len(data) == 0 {
+		return nil
+	}
+	if len(data) == 0 || data[0] != '{' {
+		return errors.New("expected a JSON object")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dest); err != nil {
 		return err
 	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		return errors.New("expected a single JSON object")
+	}
 	return nil
-}
-
-func readOptionalJSON(r *stdhttp.Request, dest any) error {
-	defer r.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(string(data)) == "" {
-		return nil
-	}
-	decoder := json.NewDecoder(strings.NewReader(string(data)))
-	decoder.DisallowUnknownFields()
-	return decoder.Decode(dest)
 }
 
 func writeJSON(w stdhttp.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
@@ -854,10 +1048,14 @@ func statusForError(err error) int {
 	switch {
 	case strings.Contains(msg, "login is required") || strings.Contains(msg, "token is required"):
 		return 401
-	case strings.Contains(msg, "not accessible") || strings.Contains(msg, "invalid upload token") || strings.Contains(msg, "invalid job token"):
+	case errors.Is(err, errAdminRequired) || strings.Contains(msg, "not accessible") || strings.Contains(msg, "invalid upload token") || strings.Contains(msg, "invalid job token"):
 		return 403
-	case errors.Is(err, store.ErrTerminalState) || strings.Contains(msg, "already terminal"):
+	case errors.Is(err, store.ErrTerminalState) || errors.Is(err, store.ErrUploadUnavailable) || strings.Contains(msg, "already terminal"):
 		return 409
+	case errors.Is(err, store.ErrQueueFull):
+		return 503
+	case errors.Is(err, store.ErrDailyJobLimit):
+		return 429
 	case errors.Is(err, sql.ErrNoRows):
 		return 404
 	default:
