@@ -6,7 +6,7 @@ COPY package.json package-lock.json tsconfig.json vite.config.ts postcss.config.
 COPY web ./web
 RUN npm ci && npm run build
 
-FROM golang:1.25-alpine AS builder
+FROM golang:1.26.11-alpine AS builder
 
 ENV CGO_ENABLED=0
 ENV GOOS=linux
@@ -22,7 +22,7 @@ COPY --from=frontend /app/web/dist ./web/dist
 
 RUN go build -ldflags="-w -s" -o /go/bin/server .
 
-FROM alpine:latest
+FROM alpine:3.24.4
 
 RUN apk add --no-cache ca-certificates ffmpeg tzdata
 
