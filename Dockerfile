@@ -6,7 +6,7 @@ COPY package.json package-lock.json tsconfig.json vite.config.ts postcss.config.
 COPY web ./web
 RUN npm ci && npm run build
 
-FROM golang:1.26.11-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 ENV CGO_ENABLED=0
 ENV GOOS=linux
