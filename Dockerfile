@@ -24,7 +24,7 @@ RUN go build -ldflags="-w -s" -o /go/bin/server .
 
 FROM alpine:3.24.4
 
-RUN apk add --no-cache ca-certificates ffmpeg tzdata
+RUN apk add --no-cache ca-certificates ffmpeg tzdata rsvg-convert util-linux-misc font-dejavu
 
 WORKDIR /app
 

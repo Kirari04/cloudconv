@@ -30,6 +30,7 @@ Prerequisites:
 - Go 1.25+
 - Node 24+
 - FFmpeg and FFprobe in `PATH`
+- For SVG input, install `rsvg-convert` (librsvg) and `prlimit` (util-linux). The Docker image includes both. SVGs are rendered from standard input without a base directory for external files.
 
 Install frontend dependencies and build assets:
 

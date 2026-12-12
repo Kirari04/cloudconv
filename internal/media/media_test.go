@@ -266,6 +266,8 @@ func TestProbeUsesMediaContents(t *testing.T) {
 		want    string
 	}{
 		{"test5.png", "photo.bin", "image"},
+		{"logo.svg", "logo.bin", "image"},
+		{"test5.mp3", "audio.svg", "audio"},
 		{"test5.mp3", "audio.png", "audio"},
 	}
 	for _, tc := range cases {

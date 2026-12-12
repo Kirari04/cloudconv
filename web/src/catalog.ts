@@ -49,7 +49,7 @@ export type PresetSummaryRow = {
   value: string;
 };
 
-const imageExt = new Set(['jpg', 'jpeg', 'png', 'webp', 'bmp', 'tiff']);
+const imageExt = new Set(['jpg', 'jpeg', 'png', 'webp', 'bmp', 'tiff', 'svg']);
 const videoExt = new Set(['mp4', 'webm', 'mov', 'avi', 'mkv', 'gif']);
 const audioExt = new Set(['mp3', 'wav', 'ogg', 'flac']);
 

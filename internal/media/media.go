@@ -415,6 +415,9 @@ func Probe(ctx context.Context, path string) (ProbeInfo, error) {
 		return ProbeInfo{}, err
 	}
 	defer file.Close()
+	if isSVG(file) {
+		return ProbeInfo{DetectedMIME: SVGMIME, MediaType: "image", HasVideo: true}, nil
+	}
 	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height,channels:stream_disposition=attached_pic:format=format_name,duration", "-of", "json", InputDescriptor)
 	cmd.Stdin = file
 	out, err := cmd.Output()

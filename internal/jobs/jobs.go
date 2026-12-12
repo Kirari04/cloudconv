@@ -358,6 +358,14 @@ func (s *Service) convert(parent context.Context, job *store.Job) {
 		return
 	}
 	defer source.Close()
+	if upload.DetectedMIME != nil && *upload.DetectedMIME == media.SVGMIME {
+		source, err = media.RasterizeSVG(ctx, source)
+		if err != nil {
+			fail("could not render SVG image")
+			return
+		}
+		defer source.Close()
+	}
 	opts, err := resolveMissingEffectiveCodecs(ctx, job.TargetFormat, media.DecodeOptions(job.OptionsJSON))
 	if err != nil {
 		fail("conversion failed: " + err.Error())

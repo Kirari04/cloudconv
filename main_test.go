@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -488,15 +490,46 @@ func TestJobCreateStoresEffectiveAV1Encoder(t *testing.T) {
 }
 
 func TestChunkedUploadConversionAndDownload(t *testing.T) {
+	convertChunked(t, "test5.png", "image/png", "jpg", "balanced", map[string]any{"maxWidth": 128})
+}
+
+func TestChunkedSVGToPNG(t *testing.T) {
+	info, err := media.Probe(t.Context(), "testdata/logo.svg")
+	if err != nil || info.MediaType != "image" || info.DetectedMIME != media.SVGMIME {
+		t.Fatalf("SVG probe: %+v, %v", info, err)
+	}
+	for _, tool := range []string{"rsvg-convert", "prlimit"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("missing %s", tool)
+		}
+	}
+	body := convertChunked(t, "logo.svg", "image/svg+xml", "png", "high", map[string]any{})
+	img, err := png.Decode(bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if img.Bounds().Dx() != 96 || img.Bounds().Dy() != 48 {
+		t.Fatalf("unexpected bounds %v", img.Bounds())
+	}
+	if _, _, _, a := img.At(0, 0).RGBA(); a != 0 {
+		t.Fatal("expected transparent corner")
+	}
+	if _, _, _, a := img.At(48, 10).RGBA(); a != 65535 {
+		t.Fatal("expected opaque fill")
+	}
+}
+
+func convertChunked(t *testing.T, filename, mime, target, preset string, options map[string]any) []byte {
+	t.Helper()
 	app := newTestApp(t)
-	data, err := os.ReadFile("testdata/test5.png")
+	data, err := os.ReadFile("testdata/" + filename)
 	if err != nil {
 		t.Fatalf("read fixture: %v", err)
 	}
 	initResp := app.decodeJSON(t, app.doJSON(t, "POST", "/api/uploads", map[string]any{
-		"filename": "test5.png",
+		"filename": filename,
 		"size":     len(data),
-		"mime":     "image/png",
+		"mime":     mime,
 	}, ""))
 	uploadID := initResp["uploadId"].(string)
 	token := initResp["token"].(string)
@@ -519,9 +552,9 @@ func TestChunkedUploadConversionAndDownload(t *testing.T) {
 		resp.Body.Close()
 	}
 	complete := app.decodeJSON(t, app.doJSON(t, "POST", "/api/uploads/"+uploadID+"/complete?token="+token, map[string]any{
-		"targetFormat": "jpg",
-		"preset":       "balanced",
-		"options":      map[string]any{"maxWidth": 128},
+		"targetFormat": target,
+		"preset":       preset,
+		"options":      options,
 	}, ""))
 	job := complete["job"].(map[string]any)
 	jobID := job["id"].(string)
@@ -543,6 +576,7 @@ func TestChunkedUploadConversionAndDownload(t *testing.T) {
 	if len(body) == 0 {
 		t.Fatal("download body was empty")
 	}
+	return body
 }
 
 func TestLegacyMultipartEndpointStillQueuesJob(t *testing.T) {
