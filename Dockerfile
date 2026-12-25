@@ -24,7 +24,7 @@ RUN go build -ldflags="-w -s" -o /go/bin/server .
 
 FROM alpine:3.24.4
 
-RUN apk upgrade --no-cache && apk add --no-cache ca-certificates ffmpeg tzdata rsvg-convert util-linux-misc font-dejavu
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates ffmpeg tzdata rsvg-convert util-linux-misc font-dejavu 'busybox>=1.37.0-r35' 'glib>=2.88.4-r1'
 
 WORKDIR /app
 
