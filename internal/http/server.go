@@ -317,9 +317,13 @@ func (s *Server) completeUploadHandler(w stdhttp.ResponseWriter, r *stdhttp.Requ
 	}
 	current := currentSession(r)
 	token := uploads.TokenFromRequest(r)
-	upload, _, err := s.uploads.Assemble(r.Context(), chi.URLParam(r, "uploadId"), current.User, token)
+	upload, info, err := s.uploads.Assemble(r.Context(), chi.URLParam(r, "uploadId"), current.User, token)
 	if err != nil {
 		writeError(w, statusForError(err), err.Error())
+		return
+	}
+	if err := media.ValidateSource(info, body.TargetFormat); err != nil {
+		writeError(w, 400, err.Error())
 		return
 	}
 	job, _, err := s.jobs.Create(r.Context(), upload, body.TargetFormat, body.Preset, body.Options)
@@ -562,7 +566,11 @@ func (s *Server) legacyUploadHandler(w stdhttp.ResponseWriter, r *stdhttp.Reques
 		writeError(w, 400, "unsupported media file")
 		return
 	}
-	if err := media.ValidateContext(r.Context(), info.MediaType, format, preset, media.ApplyPreset(format, preset, opts)); err != nil {
+	if err := media.ValidateSource(info, format); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	if err := media.ValidateContext(r.Context(), info.MediaType, format, preset, media.ApplyPreset(info.MediaType, format, preset, opts)); err != nil {
 		writeError(w, 400, err.Error())
 		return
 	}

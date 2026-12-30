@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { readSelection, timestamp } from './timing';
 import { createSessionStore, fingerprint, MAX_AGE_MS, type StoredItem } from './sessions';
 import { formatGroupLabel, isStartable, itemPercent, nextUploads, summarize, type QueueItemLike } from './state';
 import { bytesAlreadyUploaded, chunkBounds, isRetryableStatus, isTransient, needsReupload, pendingChunks, retryDelay } from '../upload';
@@ -155,5 +156,40 @@ describe('login redirects', () => {
     expect(safeNext('/\\evil.example', '/')).toBe('/');
     expect(safeNext('https://evil.example', '/')).toBe('/');
     expect(safeNext(null, '/x')).toBe('/x');
+  });
+});
+
+describe('clip timing', () => {
+  it('accepts seconds and clock times with millisecond precision', () => {
+    expect(readSelection('1.5', '01:02.375')).toEqual({ startMs: 1500, endMs: 62375 });
+    expect(readSelection('1:02:03,004', '')).toEqual({ startMs: 3723004 });
+    expect(timestamp(3723004)).toBe('1:02:03.004');
+    expect(timestamp(0)).toBe('00:00.000');
+  });
+
+  it('rejects invalid positions and reversed, empty or out-of-range clips', () => {
+    for (const value of ['', 'NaN', '-1', '00:60', '0.0001', '1e2', '1:2:3:4']) {
+      expect(() => readSelection(value, '')).toThrow();
+    }
+    expect(() => readSelection('2', '1')).toThrow();
+    expect(() => readSelection('2', '2')).toThrow();
+    expect(() => readSelection('2', '', 2000)).toThrow();
+    expect(() => readSelection('1', '2.001', 2000)).toThrow();
+    expect(readSelection('1.999', '2', 2000)).toEqual({ startMs: 1999, endMs: 2000 });
+  });
+});
+
+describe('source reuse', () => {
+  it('schedules each source once until the upload slot is released', () => {
+    const sourceFile = new File(['video'], 'clip.mp4');
+    const first = item({ status: 'waiting', sourceFile });
+    const extra = item({ status: 'waiting', sourceFile });
+    const independent = item({ status: 'waiting', sourceFile: new File(['photo'], 'file.jpg') });
+    const list = [first, extra, independent];
+    expect(nextUploads(list, 3)).toEqual([first, independent]);
+    first.status = 'uploading';
+    expect(nextUploads(list, 3)).toEqual([independent]);
+    first.status = 'converting';
+    expect(nextUploads(list, 3)).toEqual([extra, independent]);
   });
 });

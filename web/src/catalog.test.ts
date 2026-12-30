@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { outputPanel } from './converter/settings';
 import {
   audioCodecSupportsBitrate,
   detectMediaType,
@@ -30,7 +31,7 @@ describe('catalog helpers', () => {
   it('resets codec choices when the target container changes', () => {
     const catalog = codecCatalog();
     const options: Record<string, string | number | boolean> = { videoCodec: 'h265', audioCodec: 'aac', audioBitrate: 128 };
-    resetInvalidCodecOptions(options, formatById(catalog, 'webm'));
+    resetInvalidCodecOptions(options, formatById(catalog, 'webm'), 'video');
     expect(options.videoCodec).toBe('');
     expect(options.audioCodec).toBe('');
     expect(options.audioBitrate).toBe(128);
@@ -39,11 +40,49 @@ describe('catalog helpers', () => {
   it('clears bitrate and codec options for GIF targets', () => {
     const catalog = codecCatalog();
     const options: Record<string, string | number | boolean> = { videoCodec: 'h264', audioCodec: 'aac', videoBitrate: 2500, audioBitrate: 128 };
-    resetInvalidCodecOptions(options, formatById(catalog, 'gif'));
+    resetInvalidCodecOptions(options, formatById(catalog, 'gif'), 'video');
     expect(options.videoCodec).toBe('');
     expect(options.audioCodec).toBe('');
     expect(options.videoBitrate).toBeUndefined();
     expect(options.audioBitrate).toBeUndefined();
+  });
+
+  it('uses animation settings for WebP only with video sources', () => {
+    const catalog = codecCatalog();
+    const format = formatById(catalog, 'webp');
+    const options: Record<string, string | number | boolean> = { videoBitrate: 2500, quality: 81, framerate: 10 };
+    resetInvalidCodecOptions(options, format, 'video');
+    expect(options).toMatchObject({ quality: 81, framerate: 10, loop: true });
+    expect(options.videoBitrate).toBeUndefined();
+    const effect = presetEffectFor(catalog, 'balanced', 'video', 'webp');
+    expect(effect?.values).toMatchObject({ maxWidth: 480, framerate: 15, quality: 86 });
+    const rows = presetSummaryRows('video', { ...options, loop: false }, format, effect);
+    expect(rows).toContainEqual({ label: 'Output', value: 'WebP' });
+    expect(rows).toContainEqual({ label: 'Quality', value: 'Overridden to 81%' });
+    expect(rows).toContainEqual({ label: 'Loop', value: 'Off' });
+
+    resetInvalidCodecOptions(options, format, 'image');
+    expect(options.framerate).toBeUndefined();
+    expect(options.loop).toBeUndefined();
+    expect(options.quality).toBe(81);
+    expect(presetEffectFor(catalog, 'balanced', 'image', 'webp')?.values).toEqual({ quality: 86 });
+  });
+
+  it('groups WebP with GIF and offers playback controls only for video input', () => {
+    const config = { catalog: codecCatalog(), settings: {}, auth: {}, setupNeeded: false };
+    const state = { targetFormat: 'webp', preset: 'balanced', advanced: true, options: {} };
+    const panel = (active: 'video' | 'image') => outputPanel({ config, types: [{ type: active, count: 1 }], active, state });
+    const video = panel('video');
+    const animation = video.split('aria-label="Animation"')[1]?.split('role="radiogroup"')[0];
+    expect(animation).toContain('value="gif"');
+    expect(animation).toContain('value="webp"');
+    expect(video).toContain('data-option="video:loop"');
+    expect(video).toContain('data-option="video:framerate"');
+    expect(video).toContain('data-option="video:quality"');
+    const image = panel('image');
+    expect(image).not.toContain('Loop forever');
+    expect(image).not.toContain('Frame rate');
+    expect(image).toContain('data-option="image:quality"');
   });
 
   it('detects audio codec bitrate support', () => {
@@ -99,12 +138,12 @@ describe('catalog helpers', () => {
     expect(rows).toContainEqual({ label: 'Loop', value: 'Off' });
   });
 
-  it('summarizes audio presets as no audio changes', () => {
+  it('shows effective channel and bitrate defaults for audio', () => {
     const catalog = codecCatalog();
     const format = formatById(catalog, 'mp3');
     const effect = presetEffectFor(catalog, 'balanced', 'audio', 'mp3');
     const rows = presetSummaryRows('audio', {}, format, effect);
-    expect(rows).toContainEqual({ label: 'Preset effect', value: 'No audio changes' });
+    expect(rows).toContainEqual({ label: 'Channels', value: 'Original' });
     expect(rows).toContainEqual({ label: 'Audio bitrate', value: 'Auto unless changed' });
   });
 
@@ -114,7 +153,7 @@ describe('catalog helpers', () => {
     const effect = presetEffectFor(catalog, 'balanced', 'video', 'mp3');
     const rows = presetSummaryRows('video', {}, format, effect);
     expect(effect?.summary).toBe('Does not change audio settings by itself.');
-    expect(rows).toContainEqual({ label: 'Preset effect', value: 'No audio changes' });
+    expect(rows).toContainEqual({ label: 'Channels', value: 'Original' });
     expect(rows.some((row) => row.label === 'Max height')).toBe(false);
     expect(presetOptionLabel(catalog, 'balanced', 'video', 'mp3')).toBe('Balanced - no preset audio changes');
   });
@@ -139,7 +178,7 @@ describe('catalog helpers', () => {
       audioCodec: 'aac',
       audioBitrate: 128
     };
-    resetInvalidCodecOptions(audioOptions, formatById(catalog, 'mp3'));
+    resetInvalidCodecOptions(audioOptions, formatById(catalog, 'mp3'), 'video');
     expect(audioOptions.maxHeight).toBeUndefined();
     expect(audioOptions.videoBitrate).toBeUndefined();
     expect(audioOptions.videoCodec).toBe('');
@@ -147,7 +186,7 @@ describe('catalog helpers', () => {
     expect(audioOptions.audioBitrate).toBe(128);
 
     const imageOptions: Record<string, string | number | boolean> = { maxHeight: 720, quality: 86, maxWidth: 1280, audioBitrate: 128 };
-    resetInvalidCodecOptions(imageOptions, formatById(catalog, 'jpg'));
+    resetInvalidCodecOptions(imageOptions, formatById(catalog, 'jpg'), 'video');
     expect(imageOptions.maxHeight).toBeUndefined();
     expect(imageOptions.audioBitrate).toBeUndefined();
     expect(imageOptions.quality).toBe(86);
@@ -189,6 +228,11 @@ function codecCatalog(): Catalog {
             details: [{ label: 'Width', value: '480px' }],
             values: { maxWidth: 480, framerate: 15, loop: true }
           },
+          animatedWebp: {
+            summary: 'Creates an animated WebP.',
+            details: [{ label: 'Width', value: '480px' }],
+            values: { maxWidth: 480, framerate: 15, quality: 86, loop: true }
+          },
           image: {
             summary: 'Uses 86% image quality unless overridden.',
             details: [{ label: 'Quality', value: '86%' }],
@@ -196,7 +240,7 @@ function codecCatalog(): Catalog {
           },
           audio: {
             summary: 'Does not change audio settings by itself.',
-            details: [{ label: 'Preset effect', value: 'No audio changes' }],
+            details: [{ label: 'Channels', value: 'Original' }],
             values: {}
           }
         }
@@ -246,6 +290,12 @@ function codecCatalog(): Catalog {
         inputs: ['video', 'audio']
       },
       {
+        id: 'webp',
+        label: 'WebP',
+        mediaType: 'image',
+        inputs: ['video', 'image']
+      },
+      {
         id: 'jpg',
         label: 'JPG',
         mediaType: 'image',
@@ -254,3 +304,41 @@ function codecCatalog(): Catalog {
     ]
   };
 }
+
+describe('output-specific controls', () => {
+  it('discards incompatible settings when changing the output', () => {
+    const catalog = codecCatalog();
+    const options: Record<string, string | number | boolean> = {
+      rotation: 90, crop: '9:16', originalSize: true, mute: true, videoCodec: 'h264',
+      channels: 2, audioCodec: 'aac', gainDb: 5, audioBitrate: 128
+    };
+    resetInvalidCodecOptions(options, formatById(catalog, 'mp4'), 'video');
+    expect(options).toMatchObject({ rotation: 90, crop: '9:16', mute: true, audioCodec: '' });
+    expect(options.channels).toBeUndefined();
+    expect(options.gainDb).toBeUndefined();
+    expect(options.audioBitrate).toBeUndefined();
+    resetInvalidCodecOptions(options, formatById(catalog, 'mp3'), 'video');
+    expect(options).toEqual({ videoCodec: '', audioCodec: '' });
+  });
+
+  it('shows only effective settings for raw audio and lossless images', () => {
+    const catalog = codecCatalog();
+    catalog.formats.push(
+      { id: 'flac', label: 'FLAC', mediaType: 'audio', inputs: ['audio'] },
+      { id: 'png', label: 'PNG', mediaType: 'image', inputs: ['image'] }
+    );
+    const config = { catalog, settings: {}, auth: {}, setupNeeded: false };
+    const panel = (active: 'audio' | 'image', targetFormat: string) => outputPanel({
+      config, types: [{ type: active, count: 1 }], active,
+      state: { targetFormat, preset: 'balanced', advanced: true, options: {} }
+    });
+    const flac = panel('audio', 'flac');
+    expect(flac).toContain('audio:channels');
+    expect(flac).not.toContain('audio:audioBitrate');
+    expect(flac).not.toContain('Quality preset');
+    const png = panel('image', 'png');
+    expect(png).toContain('image:crop');
+    expect(png).not.toContain('image:quality');
+    expect(png).not.toContain('Quality preset');
+  });
+});

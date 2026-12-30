@@ -1,3 +1,4 @@
+export type ConversionOptions = Record<string, number | boolean | string>;
 export type MediaType = 'video' | 'audio' | 'image';
 
 export type CodecOption = {
@@ -14,6 +15,8 @@ export type FormatOption = {
   label: string;
   mediaType: string;
   inputs: string[];
+  supportsQuality?: boolean;
+  supportsBitrate?: boolean;
   videoCodecs?: CodecOption[];
   audioCodecs?: CodecOption[];
 };
@@ -29,7 +32,7 @@ export type PresetEffect = {
   values: Record<string, number | boolean | string>;
 };
 
-export type PresetEffectKey = 'video' | 'gif' | 'image' | 'audio';
+export type PresetEffectKey = 'video' | 'gif' | 'animatedWebp' | 'image' | 'audio';
 
 export type PresetDetail = {
   id: string;
@@ -59,7 +62,7 @@ export function extension(filename: string): string {
 }
 
 export function detectMediaType(file: File): MediaType | 'unknown' {
-  if (file.type.startsWith('video/')) return 'video';
+  if (file.type.startsWith('video/') || file.type === 'image/gif') return 'video';
   if (file.type.startsWith('audio/')) return 'audio';
   if (file.type.startsWith('image/') && extension(file.name) !== 'gif') return 'image';
   const ext = extension(file.name);
@@ -81,18 +84,39 @@ export function presetById(catalog: Partial<Catalog>, presetId: string) {
   return catalog.presetDetails?.find((preset) => preset.id === presetId) || fallbackPresetDetails.find((preset) => preset.id === presetId);
 }
 
-export function presetEffectFor(catalog: Partial<Catalog>, presetId: string, type: MediaType, formatId: string) {
+export function presetEffectFor(catalog: Partial<Catalog>, presetId: string, type: MediaType, formatId: string, options?: ConversionOptions) {
   const preset = presetById(catalog, presetId);
-  const key = presetEffectKeyFor(type, catalog.formats?.find((format) => format.id === formatId));
-  return preset?.effects?.[key];
+  const key = presetEffectKeyFor(type, catalog.formats?.find((format) => format.id === formatId), options);
+  return preset?.effects?.[key] ?? fallbackPresetDetails.find((item) => item.id === presetId)?.effects[key];
 }
 
-export function presetEffectKeyFor(type: MediaType, format?: FormatOption): PresetEffectKey {
-  if (format?.id === 'gif') return 'gif';
+export function isAnimation(type: MediaType, formatId: string, options?: ConversionOptions) {
+  return formatId === 'gif' || (type === 'video' && formatId === 'webp' && !options?.stillFrame);
+}
+
+export function presetEffectKeyFor(type: MediaType, format?: FormatOption, options?: ConversionOptions): PresetEffectKey {
+  if (format && isAnimation(type, format.id, options)) return format.id === 'gif' ? 'gif' : 'animatedWebp';
   if (format?.mediaType === 'video' || format?.mediaType === 'audio' || format?.mediaType === 'image') {
     return format.mediaType;
   }
   return type;
+}
+
+/** Shared by the controls, queue summary and option cleanup on target changes. */
+export function outputCapabilities(type: MediaType, format: FormatOption | undefined, options: ConversionOptions) {
+  const key = presetEffectKeyFor(type, format, options);
+  const video = key === 'video';
+  const audio = key === 'audio';
+  const animation = key === 'gif' || key === 'animatedWebp';
+  const sound = audio || (video && !options.mute);
+  const quality = (format?.supportsQuality ?? ['jpg', 'jpeg', 'webp'].includes(format?.id || '')) && !options.lossless;
+  return {
+    key, video, audio, animation, sound, quality,
+    visual: !audio,
+    timing: type === 'image' ? 'none' : key === 'image' ? 'frame' : 'clip',
+    bitrate: sound && audioCodecSupportsBitrate(format, String(options.audioCodec || '')),
+    preset: video || animation || quality
+  };
 }
 
 export function recommendedCodecLabel(format: FormatOption | undefined, kind: 'video' | 'audio', selectedId = '') {
@@ -109,18 +133,23 @@ export function presetSummaryRows(
   format: FormatOption | undefined,
   effect: PresetEffect | undefined
 ): PresetSummaryRow[] {
-  const key = presetEffectKeyFor(type, format);
-  if (key === 'gif') {
+  const { key, quality } = outputCapabilities(type, format, options);
+  if (key === 'gif' || key === 'animatedWebp') {
     const defaultWidth = numberValue(effect, 'maxWidth');
     const defaultFPS = numberValue(effect, 'framerate');
     const width = numberOption(options, 'maxWidth');
     const fps = numberOption(options, 'framerate');
-    return [
-      { label: 'Output', value: 'GIF' },
+    const rows = [
+      { label: 'Output', value: format?.label || 'GIF' },
       { label: 'Width', value: width ? `Overridden to ${width}px` : defaultWidth ? `${defaultWidth}px` : 'Auto' },
-      { label: 'FPS', value: fps ? `Overridden to ${fps} FPS` : defaultFPS ? `${defaultFPS} FPS` : 'Auto' },
-      { label: 'Loop', value: (options.loop ?? true) ? 'On' : 'Off' }
+      ...(type === 'video' ? [
+        { label: 'FPS', value: fps ? `Overridden to ${fps} FPS` : defaultFPS ? `${defaultFPS} FPS` : 'Auto' },
+        { label: 'Loop', value: (options.loop ?? true) ? 'On' : 'Off' }
+      ] : [])
     ];
+    if (type === 'video') rows.push({ label: 'Speed', value: `${Number(options.speedPercent || 100) / 100}×` });
+    if (key === 'animatedWebp') rows.push(qualityRow(options, effect));
+    return rows;
   }
 
   if (key === 'video') {
@@ -129,20 +158,18 @@ export function presetSummaryRows(
     const fps = numberOption(options, 'framerate');
     return [
       { label: 'Output', value: format?.label || 'Video' },
-      { label: 'Max height', value: height ? `Overridden to ${height}p` : defaultHeight ? `${defaultHeight}p` : 'Auto' },
+      { label: 'Max height', value: options.originalSize ? 'Original' : height ? `Overridden to ${height}p` : defaultHeight ? `${defaultHeight}p` : 'Auto' },
       { label: 'Video codec', value: codecSummary(format, 'video', String(options.videoCodec || '')) },
-      { label: 'Audio codec', value: codecSummary(format, 'audio', String(options.audioCodec || '')) },
+      { label: 'Audio codec', value: options.mute ? 'Muted' : codecSummary(format, 'audio', String(options.audioCodec || '')) },
       { label: 'FPS', value: fps ? `Overridden to ${fps} FPS` : 'Original' }
     ];
   }
 
   if (key === 'image') {
-    const defaultQuality = numberValue(effect, 'quality');
-    const quality = numberOption(options, 'quality');
     const width = numberOption(options, 'maxWidth');
     return [
       { label: 'Output', value: format?.label || 'Image' },
-      { label: 'Quality', value: quality ? `Overridden to ${quality}%` : defaultQuality ? `${defaultQuality}%` : 'Auto' },
+      ...(quality || options.lossless ? [qualityRow(options, effect)] : []),
       { label: 'Max width', value: width ? `Limited to ${width}px` : 'Original' }
     ];
   }
@@ -150,9 +177,19 @@ export function presetSummaryRows(
   const audioBitrate = numberOption(options, 'audioBitrate');
   return [
     { label: 'Output', value: format?.label || 'Audio' },
-    { label: 'Preset effect', value: 'No audio changes' },
-    { label: 'Audio bitrate', value: audioBitrate ? `Overridden to ${audioBitrate} kbps` : 'Auto unless changed' }
+    ...(audioCodecSupportsBitrate(format, '') ? [
+      { label: 'Audio bitrate', value: audioBitrate ? `Overridden to ${audioBitrate} kbps` : 'Auto unless changed' }
+    ] : []),
+    { label: 'Channels', value: options.channels === 1 ? 'Mono' : options.channels === 2 ? 'Stereo' : 'Original' },
+    { label: 'Sample rate', value: options.sampleRate ? `${options.sampleRate} Hz` : 'Auto' }
   ];
+}
+
+function qualityRow(options: Record<string, number | boolean | string>, effect?: PresetEffect) {
+  if (options.lossless) return { label: 'Quality', value: 'Lossless' };
+  const defaultQuality = numberValue(effect, 'quality');
+  const quality = numberOption(options, 'quality');
+  return { label: 'Quality', value: quality ? `Overridden to ${quality}%` : defaultQuality ? `${defaultQuality}%` : 'Auto' };
 }
 
 export function presetOptionLabel(catalog: Partial<Catalog>, presetId: string, type: MediaType, formatId: string) {
@@ -161,7 +198,7 @@ export function presetOptionLabel(catalog: Partial<Catalog>, presetId: string, t
   const key = presetEffectKeyFor(type, catalog.formats?.find((format) => format.id === formatId));
   const label = preset?.label || titleCase(presetId);
   if (!effect) return label;
-  if (key === 'gif') {
+  if (key === 'gif' || key === 'animatedWebp') {
     const width = numberValue(effect, 'maxWidth');
     const fps = numberValue(effect, 'framerate');
     return width && fps ? `${label} - ${width}px / ${fps} FPS` : label;
@@ -177,57 +214,48 @@ export function presetOptionLabel(catalog: Partial<Catalog>, presetId: string, t
   return `${label} - no preset audio changes`;
 }
 
-export function presetPlaceholder(catalog: Partial<Catalog>, presetId: string, type: MediaType, formatId: string, key: string, fallback: string) {
-  const effect = presetEffectFor(catalog, presetId, type, formatId);
+export function presetPlaceholder(catalog: Partial<Catalog>, presetId: string, type: MediaType, formatId: string, key: string, fallback: string, options?: ConversionOptions) {
+  const effect = presetEffectFor(catalog, presetId, type, formatId, options);
   const value = numberValue(effect, key);
   return value ? String(value) : fallback;
 }
 
-export function resetInvalidCodecOptions(options: Record<string, number | boolean | string>, format?: FormatOption) {
-  const key = format ? presetEffectKeyFor('video', format) : undefined;
-  if (format?.id === 'gif') {
-    options.videoCodec = '';
-    options.audioCodec = '';
+export function resetInvalidCodecOptions(options: ConversionOptions, format: FormatOption | undefined, type: MediaType) {
+  if (format?.id !== 'webp') delete options.lossless;
+  if (format?.id !== 'webp' || type !== 'video') delete options.stillFrame;
+  const caps = outputCapabilities(type, format, options);
+  if (!caps.visual) {
+    delete options.rotation;
+    delete options.mirror;
+    delete options.crop;
+  }
+  if (!caps.video) {
     delete options.maxHeight;
-    delete options.quality;
+    delete options.originalSize;
     delete options.videoBitrate;
-    delete options.audioBitrate;
-    return;
+    delete options.mute;
   }
-  if (key === 'audio') {
-    options.videoCodec = '';
-    options.audioCodec = '';
-    delete options.maxHeight;
-    delete options.maxWidth;
-    delete options.videoBitrate;
-    delete options.framerate;
-    delete options.quality;
+  if (!caps.sound) {
+    delete options.channels;
+    delete options.gainDb;
+  }
+  if (!caps.audio) delete options.sampleRate;
+  if (caps.audio || caps.video) delete options.maxWidth;
+  if (!caps.quality) delete options.quality;
+  if (caps.animation && type === 'video') {
+    options.loop ??= true;
+  } else {
     delete options.loop;
-  } else if (key === 'image') {
-    options.videoCodec = '';
-    options.audioCodec = '';
-    delete options.maxHeight;
-    delete options.videoBitrate;
-    delete options.audioBitrate;
-    delete options.framerate;
-    delete options.loop;
-  } else if (key === 'video') {
-    delete options.maxWidth;
-    delete options.quality;
-    delete options.loop;
+    delete options.speedPercent;
+    if (!caps.video) delete options.framerate;
   }
-  if (!format?.videoCodecs?.some((codec) => codec.id === options.videoCodec)) {
-    options.videoCodec = '';
-  }
-  if (!format?.audioCodecs?.some((codec) => codec.id === options.audioCodec)) {
-    options.audioCodec = '';
-  }
-  if (!audioCodecSupportsBitrate(format, String(options.audioCodec || ''))) {
-    delete options.audioBitrate;
-  }
+  if (!format?.videoCodecs?.some((codec) => codec.id === options.videoCodec)) options.videoCodec = '';
+  if (!caps.sound || !format?.audioCodecs?.some((codec) => codec.id === options.audioCodec)) options.audioCodec = '';
+  if (!caps.sound || !audioCodecSupportsBitrate(format, String(options.audioCodec || ''))) delete options.audioBitrate;
 }
 
 export function audioCodecSupportsBitrate(format: FormatOption | undefined, audioCodecId: string) {
+  if (format?.mediaType === 'audio') return format.supportsBitrate ?? ['mp3', 'ogg'].includes(format.id);
   if (!format?.audioCodecs?.length) return true;
   const choice = audioCodecId
     ? format.audioCodecs.find((codec) => codec.id === audioCodecId)
@@ -261,7 +289,7 @@ const fallbackPresetDetails: PresetDetail[] = [
   presetDetail('high', 'High', 'Higher quality output with larger files.', 1080, 720, 20, 95)
 ];
 
-function presetDetail(id: string, label: string, summary: string, videoHeight: number, gifWidth: number, gifFPS: number, imageQuality: number): PresetDetail {
+function presetDetail(id: string, label: string, summary: string, videoHeight: number, animationWidth: number, animationFPS: number, imageQuality: number): PresetDetail {
   return {
     id,
     label,
@@ -273,9 +301,14 @@ function presetDetail(id: string, label: string, summary: string, videoHeight: n
         values: { maxHeight: videoHeight }
       },
       gif: {
-        summary: `Creates a ${gifWidth}px wide GIF at ${gifFPS} FPS.`,
-        details: [{ label: 'Width', value: `${gifWidth}px` }],
-        values: { maxWidth: gifWidth, framerate: gifFPS, loop: true }
+        summary: `Creates a ${animationWidth}px wide GIF at ${animationFPS} FPS.`,
+        details: [{ label: 'Width', value: `${animationWidth}px` }],
+        values: { maxWidth: animationWidth, framerate: animationFPS, loop: true }
+      },
+      animatedWebp: {
+        summary: `Creates an animated WebP up to ${animationWidth}px wide at ${animationFPS} FPS.`,
+        details: [{ label: 'Width', value: `${animationWidth}px` }],
+        values: { maxWidth: animationWidth, framerate: animationFPS, quality: imageQuality, loop: true }
       },
       image: {
         summary: `Uses ${imageQuality}% image quality unless overridden.`,

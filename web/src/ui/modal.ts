@@ -14,9 +14,11 @@ export type ModalOptions = {
   canSubmit?: (form: HTMLFormElement) => boolean;
   /** Extra binding after the modal is in the DOM. */
   onOpen?: (form: HTMLFormElement) => void;
+  onClose?: () => void;
   cancelText?: string;
 };
 
+let cleanup: (() => void) | undefined;
 let restoreFocus: HTMLElement | null = null;
 let keyHandler: ((event: KeyboardEvent) => void) | null = null;
 
@@ -27,6 +29,8 @@ export function isModalOpen() {
 export function closeModal() {
   const root = document.querySelector('#modal-root');
   if (!root || !root.childElementCount) return;
+  cleanup?.();
+  cleanup = undefined;
   root.replaceChildren();
   if (keyHandler) document.removeEventListener('keydown', keyHandler, true);
   keyHandler = null;
@@ -39,6 +43,8 @@ export function closeModal() {
 export function openModal(options: ModalOptions) {
   const root = document.querySelector<HTMLElement>('#modal-root');
   if (!root) return;
+  cleanup?.();
+  cleanup = options.onClose;
   if (!isModalOpen()) restoreFocus = document.activeElement as HTMLElement | null;
   if (keyHandler) document.removeEventListener('keydown', keyHandler, true);
 

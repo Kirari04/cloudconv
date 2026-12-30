@@ -1,10 +1,12 @@
 import type { AppConfig } from '../api';
 import {
-  audioCodecSupportsBitrate,
+  extension,
   detectMediaType,
   formatById,
   formatsFor,
   humanBytes,
+  isAnimation,
+  outputCapabilities,
   resetInvalidCodecOptions,
   type MediaType
 } from '../catalog';
@@ -16,6 +18,9 @@ import { toast } from '../ui/toast';
 import { refreshDownload, trackJob, uploadAndConvert, type UploadController, type UploadOptions, type UploadProgress, type UploadSession } from '../upload';
 import { createSessionStore, fingerprint, loadPrefs, savePrefs, type StoredItem } from './sessions';
 import { outputPanel, outputSummary, TYPE_META, type GroupState } from './settings';
+import { previewFraming } from './framing';
+import { describeOutput, inspectSource, outputError, type SourceInfo } from './output';
+import { editTiming, timestamp, type Selection } from './timing';
 import { ACTIVE, HOLDS_UPLOAD_SLOT, isStartable, itemPercent, nextUploads, summarize, TERMINAL, type ItemStatus } from './state';
 
 type Item = {
@@ -29,6 +34,10 @@ type Item = {
   reason?: string;
   progress?: UploadProgress;
   options?: UploadOptions;
+  draft?: GroupState;
+  source?: SourceInfo;
+  frameMs?: number;
+  trim?: Selection;
   session?: UploadSession;
   jobId?: string;
   token?: string;
@@ -48,6 +57,27 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
   const openPreviews = new Set<string>();
   let activeType: MediaType = 'video';
   let focusedId = '';
+  let editing: Item | undefined;
+  const inspections: Item[] = [];
+  let reading = 0;
+
+  function inspectNext() {
+    while (reading < 3 && inspections.length) {
+      const item = inspections.shift()!;
+      if (!item.file || item.type === 'unknown' || !items.includes(item)) continue;
+      reading++;
+      void inspectSource(item.file, item.type).then((info) => {
+        for (const row of items) {
+          if (row.file !== item.file) continue;
+          row.source = { ...row.source, ...info };
+          if (canStart(row)) scheduleRender(row.id);
+        }
+      }).finally(() => {
+        reading--;
+        inspectNext();
+      });
+    }
+  }
   const maxBytes = Number(config.settings.max_upload_bytes || 0);
   const configuredConcurrency = Number.parseInt(String(config.settings.max_active_uploads_per_ip || '1'), 10);
   const maxConcurrent = configuredConcurrency > 0 ? configuredConcurrency : 1;
@@ -176,8 +206,13 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
         item.status = 'unsupported';
         item.reason = `Larger than ${humanBytes(maxBytes)}`;
       }
+      if (canStart(item)) {
+        if (extension(file.name) === 'gif' || file.type === 'image/gif') item.source = { silent: true };
+        inspections.push(item);
+      }
       items.push(item);
     }
+    inspectNext();
     if (resumed) toast(`Resuming ${resumed} earlier file${resumed === 1 ? '' : 's'}.`);
     if (duplicates) toast(`${duplicates} file${duplicates === 1 ? ' is' : 's are'} already in the list.`);
     const firstNew = items.find((item) => canStart(item));
@@ -192,12 +227,86 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
     return MEDIA_TYPES.filter((type) => present.has(type));
   }
 
+  function draftFor(item: Item) {
+    return item.draft ?? states[item.type as MediaType];
+  }
+
+  function panelState(type: MediaType) {
+    return editing?.type === type ? draftFor(editing) : states[type];
+  }
+
+  function customize(item: Item, addOutput = false) {
+    if (!item.file || item.type === 'unknown') return;
+    activeType = item.type;
+    const state = draftFor(item);
+    if (addOutput) {
+      const { name, size, file, fingerprint, type, session, frameMs, trim, source } = item;
+      item = { id: crypto.randomUUID(), name, size, file, fingerprint, type, session, frameMs, trim, source, status: 'ready' };
+      items.push(item);
+    }
+    item.draft ??= { ...state, options: { ...state.options } };
+    editing = item;
+    renderAll();
+    const panel = workspace.querySelector<HTMLElement>('#output-title');
+    panel?.focus({ preventScroll: true });
+    panel?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function isStill(item: Item) {
+    if (item.type !== 'video') return false;
+    const state = draftFor(item);
+    return outputCapabilities(item.type, formatById(config.catalog, state.targetFormat), state.options).timing === 'frame';
+  }
+
+  function plannedOutput(item: Item): UploadOptions {
+    const { targetFormat, preset, options: shared } = draftFor(item);
+    const options = { ...shared };
+    const { startMs, endMs } = timing(item);
+    if (startMs) options.startMs = startMs;
+    if (endMs) options.endMs = endMs;
+    const format = formatById(config.catalog, targetFormat);
+    if (item.source?.silent && format?.mediaType === 'video' && targetFormat !== 'gif') {
+      options.mute = true;
+      resetInvalidCodecOptions(options, format, 'video');
+    }
+    return { targetFormat, preset, options };
+  }
+
+  function timing(item: Item): Selection {
+    return isStill(item) ? { startMs: item.frameMs ?? 0 } : item.trim ?? { startMs: 0 };
+  }
+
+  function editItem(item: Item) {
+    if (!item.file || !canStart(item)) return;
+    const still = isStill(item);
+    editTiming(item.file, item.type === 'audio', still, timing(item), (value) => {
+      if (still) item.frameMs = value.startMs;
+      else item.trim = value;
+      renderRow(item.id);
+    });
+  }
+
   function startAll() {
     const startable = items.filter((item) => canStart(item));
     if (startable.length === 0) return;
-    for (const item of startable) {
-      const state = states[item.type as MediaType];
-      item.options = { targetFormat: state.targetFormat, preset: state.preset, options: { ...state.options } };
+    const plans = startable.map((item) => ({ item, output: plannedOutput(item) }));
+    const seen = new Map<File, Set<string>>();
+    for (const { item, output } of plans) {
+      const error = outputError(config.catalog, item.type as MediaType, output, item.source);
+      const values = Object.entries(output.options).filter(([, value]) => value !== '' && value !== false && value !== 0);
+      const key = JSON.stringify([output.targetFormat, output.preset, values.sort(([a], [b]) => a.localeCompare(b))]);
+      const outputs = seen.get(item.file!) ?? new Set<string>();
+      if (error || outputs.has(key)) {
+        toast(`${item.name} — ${error || 'Choose different settings for the second output.'}`, 'error');
+        customize(item);
+        return;
+      }
+      outputs.add(key);
+      seen.set(item.file!, outputs);
+    }
+    editing = undefined;
+    for (const { item, output } of plans) {
+      item.options = output;
       item.status = 'waiting';
       item.progress = { phase: 'queued', uploadPercent: 0, convertPercent: 0, message: 'Waiting' };
     }
@@ -223,6 +332,10 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
             store.upsert({ id: item.id, fingerprint: item.fingerprint, name: item.name, size: item.size, type: item.type, options: item.options!, session, phase: 'uploading' });
           },
           onJob: (jobId, token) => {
+            // Sibling outputs can now use the assembled source, even while this job converts.
+            for (const other of items) {
+              if (other.file === item.file && (other.status === 'waiting' || other.status === 'ready')) other.session = item.session;
+            }
             item.jobId = jobId;
             item.token = token;
             store.update(item.id, { jobId, token, phase: 'converting' });
@@ -281,6 +394,7 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
     if (item.status === 'waiting') {
       // Not started yet: put it back so it can be converted with different settings.
       item.status = 'ready';
+      item.options = undefined;
       item.progress = undefined;
       renderAll();
       return;
@@ -297,6 +411,25 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
         .catch((error) => toast(error instanceof Error ? error.message : 'Could not cancel.', 'error'));
       return;
     }
+  }
+
+  function reviseItem(item: Item) {
+    if (!item.file || item.type === 'unknown') return;
+    if (item.options) {
+      const { targetFormat, preset, options } = item.options;
+      const { startMs, endMs, ...edits } = options;
+      item.draft = { targetFormat, preset, options: edits, advanced: draftFor(item).advanced };
+      if (isStill(item)) item.frameMs = Number(startMs || 0);
+      else if (startMs || endMs) item.trim = { startMs: Number(startMs || 0), endMs: endMs ? Number(endMs) : undefined };
+    }
+    if (item.status === 'finished') return customize(item, true);
+    store.remove(item.id);
+    item.status = 'ready';
+    item.options = undefined;
+    item.progress = undefined;
+    item.jobId = undefined;
+    item.token = undefined;
+    customize(item);
   }
 
   function retryItem(item: Item) {
@@ -356,6 +489,7 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
       status: item.status,
       uploadPercent: item.progress?.uploadPercent,
       convertPercent: item.progress?.convertPercent,
+      sourceFile: item.file,
       hasFile: Boolean(item.file)
     }));
   }
@@ -447,6 +581,11 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
     const types = presentTypes();
     const outputType = types.includes(activeType) ? activeType : types[0];
     const showOutput = Boolean(outputType);
+    if (showOutput) activeType = outputType;
+    if (editing && (!items.includes(editing) || !canStart(editing) || editing.type !== activeType)) editing = undefined;
+    const group = items.filter((item) => item.type === outputType && canStart(item));
+    const silent = editing ? editing.source?.silent : group.every((item) => item.source?.silent);
+    const customCount = group.filter((item) => item.draft).length;
     return `
       <div class="grid gap-8 ${showOutput ? 'lg:grid-cols-[minmax(0,1fr)_21rem] lg:items-start lg:gap-10' : ''}">
         <section class="min-w-0" aria-labelledby="queue-title">
@@ -469,9 +608,9 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
         </section>
         ${showOutput ? `
         <aside class="min-w-0 lg:sticky lg:top-6 lg:border-l lg:border-line lg:pl-7" aria-labelledby="output-title">
-          <h2 id="output-title" class="section-title">Output</h2>
+          <h2 id="output-title" tabindex="-1" class="section-title outline-none">Output</h2>
           <div class="mt-4" id="output-panel">
-            ${outputPanel({ config, types: types.map((type) => ({ type, count: summary.readyByType[type] })), active: outputType, state: states[outputType] })}
+            ${outputPanel({ config, types: types.map((type) => ({ type, count: summary.readyByType[type] })), active: outputType, state: panelState(outputType), scope: editing, silent, customCount })}
           </div>
           <div class="mt-6 hidden lg:block">
             ${convertButton(summary.ready, 'convert-desktop')}
@@ -484,10 +623,12 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
   }
 
   function convertButton(ready: number, focusKey: string) {
+    const sources = new Set(items.filter(canStart).map((item) => item.file));
+    const noun = sources.size < ready ? 'outputs' : ready === 1 ? 'file' : 'files';
     return `
       <button type="button" class="btn btn-primary btn-lg w-full" data-start data-focus="${focusKey}" aria-keyshortcuts="${modKey === '⌘' ? 'Meta' : 'Control'}+Enter">
         <i data-lucide="arrow-right-left"></i>
-        Convert ${ready} file${ready === 1 ? '' : 's'}
+        Convert ${ready} ${noun}
       </button>`;
   }
 
@@ -523,7 +664,7 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
 
   function row(item: Item) {
     const tabIndex = (focusedId ? item.id === focusedId : item === items[0]) ? 0 : -1;
-    return `<li data-row="${escapeHTML(item.id)}" data-focus="row-${escapeHTML(item.id)}" tabindex="${tabIndex}" class="px-1 py-3.5 outline-none focus-visible:bg-sunken/50 focus-visible:shadow-[inset_2px_0_0_rgb(var(--signal))] sm:px-2" aria-label="${escapeHTML(rowLabel(item))}">${rowInner(item)}</li>`;
+    return `<li data-row="${escapeHTML(item.id)}" data-focus="row-${escapeHTML(item.id)}" tabindex="${tabIndex}" class="${editing === item ? 'bg-sunken/60 shadow-[inset_2px_0_0_rgb(var(--signal))]' : ''} px-1 py-3.5 outline-none focus-visible:bg-sunken/50 focus-visible:shadow-[inset_2px_0_0_rgb(var(--signal))] sm:px-2" aria-label="${escapeHTML(rowLabel(item))}">${rowInner(item)}</li>`;
   }
 
   function rowLabel(item: Item) {
@@ -560,14 +701,40 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
     }
   }
 
+  function outputActions(item: Item) {
+    if (!canStart(item)) return '';
+    const id = escapeHTML(item.id);
+    const name = escapeHTML(item.name);
+    const still = isStill(item);
+    const timed = item.type === 'video' || item.type === 'audio';
+    const edits = draftFor(item).options;
+    const showFraming = item.type === 'image' || (item.type === 'video' && !item.source?.silent && (still || edits.crop || edits.rotation || edits.mirror));
+    return `
+      <div class="ml-8 mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] sm:ml-9 sm:gap-x-5">
+        ${timed ? `<button type="button" class="inline-flex min-h-8 items-center gap-1.5 font-medium text-signal-ink hover:underline" data-timing="${id}" data-focus="timing-${id}">
+          <i class="h-3.5 w-3.5" data-lucide="${still ? 'image' : 'timer'}"></i>${still ? 'Choose frame' : 'Trim'}
+        </button>` : ''}
+        ${showFraming ? `<button type="button" class="inline-flex min-h-8 items-center gap-1.5 font-medium text-signal-ink hover:underline" data-framing="${id}" data-focus="framing-${id}">
+          <i class="h-3.5 w-3.5" data-lucide="eye"></i>Preview
+        </button>` : ''}
+        <button type="button" class="inline-flex min-h-8 items-center gap-1.5 font-medium hover:underline ${item.draft ? 'text-signal-ink' : 'text-muted'}" data-customize="${id}" aria-pressed="${editing === item}" aria-label="Customize output for ${name}">
+          <i class="h-3.5 w-3.5" data-lucide="sliders-horizontal"></i>${item.draft ? 'Custom settings' : 'Customize'}
+        </button>
+        <button type="button" class="inline-flex min-h-8 items-center gap-1.5 font-medium text-muted hover:underline" data-add-output="${id}" aria-label="Add another output for ${name}">
+          <i class="h-3.5 w-3.5" data-lucide="plus"></i>Add output
+        </button>
+      </div>`;
+  }
+
   function rowInner(item: Item) {
     const meta = item.type === 'unknown' ? null : TYPE_META[item.type];
     const p = item.progress;
-    const target = item.options
-      ? outputSummary(config, item.options)
-      : item.type !== 'unknown' && item.status === 'ready'
-        ? outputSummary(config, states[item.type])
-        : '';
+    const output = canStart(item) ? plannedOutput(item) : item.options;
+    const type = item.type as MediaType;
+    const target = output ? outputSummary(config, output, type) : '';
+    const error = output && canStart(item) ? outputError(config.catalog, type, output, item.source) : '';
+    const description = output ? describeOutput(config.catalog, type, output, item.source) : '';
+    const source = item.source;
     const percent = Math.round(itemPercent({ status: item.status, uploadPercent: p?.uploadPercent, convertPercent: p?.convertPercent }));
     const showMeter = ['uploading', 'paused', 'queued', 'converting', 'waiting'].includes(item.status);
     return `
@@ -579,6 +746,8 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
           <p class="truncate text-[15px] font-medium" title="${escapeHTML(item.name)}">${escapeHTML(item.name)}</p>
           <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">
             ${statusChip(item)}
+            ${source?.width && source?.height ? `<span class="num text-xs">${source.width} × ${source.height}</span>` : ''}
+            ${source?.durationMs ? `<span class="num text-xs">${timestamp(source.durationMs)}</span>` : ''}
             <span class="num text-xs">${humanBytes(item.size)}${item.status === 'finished' && p?.outputSizeBytes ? `<span class="text-faint"> → </span>${humanBytes(p.outputSizeBytes)}` : ''}</span>
             ${target ? `<span class="text-xs text-faint sm:hidden">${targetHTML(target)}</span>` : ''}
             ${item.status === 'finished' && p?.expiresAt ? expiryNote(p.expiresAt) : ''}
@@ -587,6 +756,8 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
         ${target ? `<span class="mt-0.5 hidden w-32 shrink-0 items-baseline justify-end gap-1.5 text-xs text-faint sm:flex" aria-hidden="true"><i data-lucide="arrow-right" class="h-3 w-3 self-center"></i>${targetHTML(target)}</span>` : ''}
         <div class="flex shrink-0 items-center gap-0.5">${actions(item)}</div>
       </div>
+      ${error || description ? `<p class="ml-8 mt-1.5 text-xs leading-relaxed sm:ml-9 ${error ? 'text-danger' : 'text-muted'}">${escapeHTML(error || description)}</p>` : ''}
+      ${outputActions(item)}
       ${
         showMeter
           ? `
@@ -676,6 +847,9 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
     const id = escapeHTML(item.id);
     const name = escapeHTML(item.name);
     const remove = `<button type="button" class="icon-btn is-danger" data-remove="${id}" data-focus="remove-${id}" aria-label="Remove ${name}" title="Remove"><i data-lucide="x"></i></button>`;
+    const revise = item.file && item.type !== 'unknown'
+      ? `<button type="button" class="icon-btn" data-revise="${id}" title="Change settings" aria-label="Change settings for ${name}"><i data-lucide="pencil"></i></button>`
+      : '';
     const cancel = `<button type="button" class="icon-btn is-danger" data-cancel="${id}" data-focus="cancel-${id}" aria-label="Cancel ${name}" title="Cancel"><i data-lucide="circle-x"></i></button>`;
     switch (item.status) {
       case 'uploading':
@@ -691,6 +865,7 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
         const url = item.progress?.downloadUrl || '';
         const canPreview = Boolean(previewKind(item));
         return `
+          ${revise}
           ${canPreview ? `<button type="button" class="icon-btn ${openPreviews.has(item.id) ? 'text-signal-ink' : ''}" data-preview="${id}" data-focus="preview-${id}" aria-expanded="${openPreviews.has(item.id)}" aria-label="Preview ${name}" title="Preview"><i data-lucide="eye"></i></button>` : ''}
           <a class="btn btn-ghost btn-sm text-signal-ink" href="${escapeHTML(url)}" download data-focus="download-${id}" data-download="${id}" aria-label="Download ${name}"><i data-lucide="download"></i><span class="hidden sm:inline">Download</span></a>
           <button type="button" class="icon-btn" data-remove="${id}" data-focus="remove-${id}" aria-label="Remove ${name} from list" title="Remove from list"><i data-lucide="x"></i></button>`;
@@ -698,7 +873,7 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
       case 'error':
       case 'canceled':
         return item.file && item.options
-          ? `<button type="button" class="btn btn-secondary btn-sm" data-retry="${id}" data-focus="retry-${id}"><i data-lucide="rotate-cw"></i>${item.progress?.expired ? 'Convert again' : item.progress?.failedStage === 'upload' && item.session && item.status === 'error' ? 'Resume' : 'Retry'}</button>${remove}`
+          ? `${revise}<button type="button" class="btn btn-secondary btn-sm" data-retry="${id}" data-focus="retry-${id}"><i data-lucide="rotate-cw"></i>${item.progress?.expired ? 'Convert again' : item.progress?.failedStage === 'upload' && item.session && item.status === 'error' ? 'Resume' : 'Retry'}</button>${remove}`
           : remove;
       case 'interrupted':
         return `<button type="button" class="btn btn-secondary btn-sm" data-browse data-focus="pick-${id}"><i data-lucide="folder-open"></i>Select file</button>${remove}`;
@@ -740,6 +915,18 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
         fileInput.click();
         return;
       }
+      if ('batch' in data || data.inherit) {
+        if (editing && data.inherit === editing.id) editing.draft = undefined;
+        editing = undefined;
+        renderAll();
+        return;
+      }
+      if ('resetOptions' in data) {
+        const state = panelState(activeType);
+        state.options = state.options.stillFrame ? { stillFrame: true } : isAnimation(activeType, state.targetFormat) ? { loop: true } : {};
+        renderAll();
+        return;
+      }
       if ('start' in data) return startAll();
       if ('downloadAll' in data) return downloadAll();
       if ('clearFinished' in data) return clearFinished();
@@ -747,14 +934,18 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
       if ('logout' in data) return;
       const plainClick = !(event as MouseEvent).metaKey && !(event as MouseEvent).ctrlKey && !(event as MouseEvent).shiftKey && !(event as MouseEvent).altKey;
       if (data.download && plainClick) event.preventDefault();
-      const item = items.find((candidate) => candidate.id === (data.remove || data.cancel || data.pause || data.resume || data.retry || data.preview || data.download));
+      const item = items.find((candidate) => candidate.id === (data.remove || data.cancel || data.pause || data.resume || data.retry || data.preview || data.download || data.timing || data.revise || data.customize || data.addOutput || data.framing));
       if (!item) return;
       focusedId = item.id;
-      if (data.remove) removeItem(item.id);
+      if (data.customize || data.addOutput) customize(item, Boolean(data.addOutput));
+      else if (data.remove) removeItem(item.id);
       else if (data.cancel) cancelItem(item);
       else if (data.pause) item.controller?.pause();
       else if (data.resume) item.controller?.resume();
       else if (data.retry) retryItem(item);
+      else if (data.timing) editItem(item);
+      else if (data.framing && item.file) previewFraming(item.file, item.type === 'video', plannedOutput(item).options);
+      else if (data.revise) reviseItem(item);
       else if (data.download && plainClick) void download(item);
       else if (data.preview) {
         if (openPreviews.has(item.id)) openPreviews.delete(item.id);
@@ -763,50 +954,62 @@ export function renderConverter(root: HTMLElement, config: AppConfig) {
       }
     });
 
+    // A full panel re-render on blur would remove the button the user just clicked.
+    workspace.addEventListener('input', (event) => {
+      const input = event.target as HTMLInputElement;
+      if (input.type !== 'number' || !input.dataset.option) return;
+      const key = input.dataset.option.split(':')[1];
+      const state = panelState(activeType);
+      if (input.value === '' && !input.validity.badInput) delete state.options[key];
+      else state.options[key] = input.valueAsNumber;
+      const message = outputError(config.catalog, activeType, state);
+      const alert = workspace.querySelector<HTMLElement>('[data-option-error]')!;
+      alert.textContent = message;
+      alert.hidden = !message;
+      for (const item of items) {
+        if (canStart(item) && draftFor(item) === state) scheduleRender(item.id);
+      }
+    });
+
     workspace.addEventListener('change', (event) => {
       const input = event.target as HTMLInputElement | HTMLSelectElement;
       if (input.dataset.settingsType !== undefined) {
+        editing = undefined;
         activeType = input.value as MediaType;
         renderAll();
         return;
       }
-      if (input.dataset.setFormat) {
-        const type = input.dataset.setFormat as MediaType;
-        states[type].targetFormat = input.value;
-        resetInvalidCodecOptions(states[type].options, formatById(config.catalog, input.value));
-        if (input.value === 'gif' && states[type].options.loop === undefined) states[type].options.loop = true;
-        rememberPrefs();
-        renderAll();
-        return;
-      }
-      if (input.dataset.preset) {
-        const type = input.dataset.preset as MediaType;
-        states[type].preset = input.value;
-        rememberPrefs();
-        renderAll();
-        return;
-      }
-      if (input.dataset.option) {
-        const [type, key] = input.dataset.option.split(':') as [MediaType, string];
-        const options = states[type].options;
+      const state = panelState(activeType);
+      // The browser dispatches details.toggle asynchronously. A quick change can
+      // replace the panel before that event reaches the workspace.
+      state.advanced = workspace.querySelector<HTMLDetailsElement>('[data-advanced]')?.open ?? false;
+      const options = state.options;
+      if (input.type === 'number') return;
+      if (input.dataset.webpMode !== undefined) {
+        options.stillFrame = input.value === 'still';
+      } else if (input.dataset.setFormat) {
+        state.targetFormat = input.value;
+      } else if (input.dataset.preset) {
+        state.preset = input.value;
+      } else if (input.dataset.option) {
+        const [, key] = input.dataset.option.split(':');
         if (input instanceof HTMLInputElement && input.type === 'checkbox') options[key] = input.checked;
-        else if (input instanceof HTMLInputElement && input.type === 'number') {
-          const value = Number(input.value);
-          if (input.value === '' || !Number.isFinite(value) || value <= 0) delete options[key];
-          else options[key] = Math.round(value);
+        else if (input.dataset.numeric !== undefined) {
+          if (key === 'maxHeight') options.originalSize = input.value === 'original';
+          if (input.value === '' || input.value === 'original') delete options[key];
+          else options[key] = Number(input.value);
         } else options[key] = input.value;
-        if (key === 'audioCodec' && !audioCodecSupportsBitrate(formatById(config.catalog, states[type].targetFormat), String(options.audioCodec || ''))) {
-          delete options.audioBitrate;
-        }
-        renderAll();
-      }
+      } else return;
+      resetInvalidCodecOptions(options, formatById(config.catalog, state.targetFormat), activeType);
+      if (!editing) rememberPrefs();
+      renderAll();
     });
 
     workspace.addEventListener(
       'toggle',
       (event) => {
         const details = event.target as HTMLDetailsElement;
-        if (details.dataset?.advanced) states[details.dataset.advanced as MediaType].advanced = details.open;
+        if (details.isConnected && details.dataset?.advanced) panelState(details.dataset.advanced as MediaType).advanced = details.open;
       },
       true
     );
@@ -958,7 +1161,7 @@ function initialStates(config: AppConfig, prefs: ReturnType<typeof loadPrefs>): 
     const fallback = formats.find((format) => format.mediaType === type)?.id || formats[0]?.id || 'mp4';
     const targetFormat = remembered && formats.some((format) => format.id === remembered.targetFormat) ? remembered.targetFormat : fallback;
     const preset = remembered && config.catalog.presets.includes(remembered.preset) ? remembered.preset : config.catalog.presets.includes('balanced') ? 'balanced' : config.catalog.presets[0] || 'balanced';
-    return { targetFormat, preset, advanced: false, options: targetFormat === 'gif' ? { loop: true } : {} };
+    return { targetFormat, preset, advanced: false, options: isAnimation(type, targetFormat) ? { loop: true } : {} };
   };
   return { video: build('video'), audio: build('audio'), image: build('image') };
 }

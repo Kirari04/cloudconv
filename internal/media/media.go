@@ -13,12 +13,14 @@ import (
 )
 
 type Format struct {
-	ID          string        `json:"id"`
-	Label       string        `json:"label"`
-	MediaType   string        `json:"mediaType"`
-	Inputs      []string      `json:"inputs"`
-	VideoCodecs []CodecChoice `json:"videoCodecs,omitempty"`
-	AudioCodecs []CodecChoice `json:"audioCodecs,omitempty"`
+	SupportsQuality bool          `json:"supportsQuality"`
+	SupportsBitrate bool          `json:"supportsBitrate"`
+	ID              string        `json:"id"`
+	Label           string        `json:"label"`
+	MediaType       string        `json:"mediaType"`
+	Inputs          []string      `json:"inputs"`
+	VideoCodecs     []CodecChoice `json:"videoCodecs,omitempty"`
+	AudioCodecs     []CodecChoice `json:"audioCodecs,omitempty"`
 }
 
 type Catalog struct {
@@ -46,6 +48,19 @@ type PresetDetailItem struct {
 }
 
 type Options struct {
+	Rotation              int    `json:"rotation,omitempty"`
+	Mirror                bool   `json:"mirror,omitempty"`
+	Crop                  string `json:"crop,omitempty"`
+	OriginalSize          bool   `json:"originalSize,omitempty"`
+	Mute                  bool   `json:"mute,omitempty"`
+	Channels              int    `json:"channels,omitempty"`
+	GainDB                int    `json:"gainDb,omitempty"`
+	SampleRate            int    `json:"sampleRate,omitempty"`
+	StillFrame            bool   `json:"stillFrame,omitempty"`
+	StartMS               int64  `json:"startMs,omitempty"`
+	EndMS                 int64  `json:"endMs,omitempty"`
+	SpeedPercent          int    `json:"speedPercent,omitempty"`
+	Lossless              bool   `json:"lossless,omitempty"`
 	MaxHeight             int    `json:"maxHeight,omitempty"`
 	MaxWidth              int    `json:"maxWidth,omitempty"`
 	VideoBitrate          int    `json:"videoBitrate,omitempty"`
@@ -179,13 +194,13 @@ var videoPresetMaxHeights = map[string]int{
 	"high":     1080,
 }
 
-var gifPresetWidths = map[string]int{
+var animationPresetWidths = map[string]int{
 	"small":    320,
 	"balanced": 480,
 	"high":     720,
 }
 
-var gifPresetFramerates = map[string]int{
+var animationPresetFramerates = map[string]int{
 	"small":    15,
 	"balanced": 15,
 	"high":     20,
@@ -208,14 +223,14 @@ func DefaultCatalog() Catalog {
 			{ID: "avi", Label: "AVI", MediaType: "video", Inputs: []string{"video"}},
 			{ID: "mkv", Label: "MKV", MediaType: "video", Inputs: []string{"video"}},
 			{ID: "gif", Label: "GIF", MediaType: "video", Inputs: []string{"video", "image"}},
-			{ID: "mp3", Label: "MP3", MediaType: "audio", Inputs: []string{"video", "audio"}},
+			{ID: "mp3", SupportsBitrate: true, Label: "MP3", MediaType: "audio", Inputs: []string{"video", "audio"}},
 			{ID: "wav", Label: "WAV", MediaType: "audio", Inputs: []string{"video", "audio"}},
-			{ID: "ogg", Label: "OGG", MediaType: "audio", Inputs: []string{"video", "audio"}},
+			{ID: "ogg", SupportsBitrate: true, Label: "OGG", MediaType: "audio", Inputs: []string{"video", "audio"}},
 			{ID: "flac", Label: "FLAC", MediaType: "audio", Inputs: []string{"video", "audio"}},
-			{ID: "jpg", Label: "JPG", MediaType: "image", Inputs: []string{"image", "video"}},
-			{ID: "jpeg", Label: "JPEG", MediaType: "image", Inputs: []string{"image", "video"}},
+			{ID: "jpg", SupportsQuality: true, Label: "JPG", MediaType: "image", Inputs: []string{"image", "video"}},
+			{ID: "jpeg", SupportsQuality: true, Label: "JPEG", MediaType: "image", Inputs: []string{"image", "video"}},
 			{ID: "png", Label: "PNG", MediaType: "image", Inputs: []string{"image", "video"}},
-			{ID: "webp", Label: "WebP", MediaType: "image", Inputs: []string{"image", "video"}},
+			{ID: "webp", SupportsQuality: true, Label: "WebP", MediaType: "image", Inputs: []string{"image", "video"}},
 			{ID: "bmp", Label: "BMP", MediaType: "image", Inputs: []string{"image"}},
 			{ID: "tiff", Label: "TIFF", MediaType: "image", Inputs: []string{"image"}},
 		},
@@ -226,8 +241,8 @@ func DefaultPresetDetails() []PresetDetail {
 	out := make([]PresetDetail, 0, len(presetIDs))
 	for _, preset := range presetIDs {
 		videoHeight := presetInt(videoPresetMaxHeights, preset)
-		gifWidth := presetInt(gifPresetWidths, preset)
-		gifFPS := presetInt(gifPresetFramerates, preset)
+		animationWidth := presetInt(animationPresetWidths, preset)
+		animationFPS := presetInt(animationPresetFramerates, preset)
 		imageQuality := presetInt(imagePresetQualities, preset)
 		out = append(out, PresetDetail{
 			ID:      preset,
@@ -244,13 +259,23 @@ func DefaultPresetDetails() []PresetDetail {
 					Values: Options{MaxHeight: videoHeight},
 				},
 				"gif": {
-					Summary: fmt.Sprintf("Creates a GIF up to %dpx wide at %d FPS.", gifWidth, gifFPS),
+					Summary: fmt.Sprintf("Creates a GIF up to %dpx wide at %d FPS.", animationWidth, animationFPS),
 					Details: []PresetDetailItem{
-						{Label: "Width", Value: fmt.Sprintf("%dpx", gifWidth)},
-						{Label: "Frame rate", Value: fmt.Sprintf("%d FPS", gifFPS)},
+						{Label: "Width", Value: fmt.Sprintf("%dpx", animationWidth)},
+						{Label: "Frame rate", Value: fmt.Sprintf("%d FPS", animationFPS)},
 						{Label: "Loop", Value: "On by default"},
 					},
-					Values: Options{MaxWidth: gifWidth, Framerate: gifFPS, Loop: true},
+					Values: Options{MaxWidth: animationWidth, Framerate: animationFPS, Loop: true},
+				},
+				"animatedWebp": {
+					Summary: fmt.Sprintf("Creates an animated WebP up to %dpx wide at %d FPS.", animationWidth, animationFPS),
+					Details: []PresetDetailItem{
+						{Label: "Width", Value: fmt.Sprintf("%dpx", animationWidth)},
+						{Label: "Frame rate", Value: fmt.Sprintf("%d FPS", animationFPS)},
+						{Label: "Quality", Value: fmt.Sprintf("%d%%", imageQuality)},
+						{Label: "Loop", Value: "On by default"},
+					},
+					Values: Options{MaxWidth: animationWidth, Framerate: animationFPS, Quality: imageQuality, Loop: true},
 				},
 				"image": {
 					Summary: fmt.Sprintf("Uses %d%% image quality unless overridden.", imageQuality),
@@ -372,6 +397,9 @@ func ResolveEffectiveCodecs(ctx context.Context, targetFormat string, opts Optio
 		opts.VideoCodec = videoChoice.ID
 	}
 
+	if opts.Mute {
+		return opts, nil
+	}
 	audioChoice, encoder := runtimeCodec(audioCodecMatrix[targetFormat], defaultAudioCodecs[targetFormat], opts.AudioCodec, encoders)
 	if encoder == "" {
 		return opts, fmt.Errorf("audio codec %s is not available on this server", audioChoice.ID)
@@ -506,6 +534,27 @@ func ValidateContext(ctx context.Context, sourceType, targetFormat, preset strin
 	if !allowed {
 		return fmt.Errorf("cannot convert %s to %s", sourceType, targetFormat)
 	}
+	if err := opts.validateEdits(*selected); err != nil {
+		return err
+	}
+	if opts.StillFrame && (sourceType != "video" || targetFormat != "webp") {
+		return errors.New("stillFrame is only valid for video to WebP")
+	}
+	if opts.Lossless && targetFormat != "webp" {
+		return errors.New("lossless is only valid for WebP")
+	}
+	if opts.SpeedPercent != 0 && (sourceType != "video" || (targetFormat != "gif" && !opts.AnimatedWebP(sourceType, targetFormat)) || opts.SpeedPercent < 25 || opts.SpeedPercent > 400) {
+		return errors.New("speedPercent must be between 25 and 400 for animated output")
+	}
+	if opts.StartMS < 0 || opts.EndMS < 0 || (opts.EndMS != 0 && opts.EndMS <= opts.StartMS) {
+		return errors.New("times must be nonnegative and endMs must be after startMs")
+	}
+	if sourceType == "image" && (opts.StartMS != 0 || opts.EndMS != 0) {
+		return errors.New("time selection requires video or audio input")
+	}
+	if opts.EndMS != 0 && selected.MediaType == "image" && !opts.AnimatedWebP(sourceType, targetFormat) {
+		return errors.New("a still frame takes a start time only")
+	}
 	if opts.MaxHeight != 0 && !isOneOf(opts.MaxHeight, 240, 360, 480, 720, 1080, 1440, 2160) {
 		return errors.New("maxHeight must be one of 240, 360, 480, 720, 1080, 1440, 2160")
 	}
@@ -528,8 +577,11 @@ func ValidateContext(ctx context.Context, sourceType, targetFormat, preset strin
 		if opts.VideoCodec != "" || opts.AudioCodec != "" {
 			return errors.New("codec options are not valid for image outputs")
 		}
-		if opts.VideoBitrate != 0 || opts.AudioBitrate != 0 || opts.Framerate != 0 {
-			return errors.New("video, audio bitrate, and framerate options are not valid for image outputs")
+		if opts.VideoBitrate != 0 || opts.AudioBitrate != 0 {
+			return errors.New("bitrate options are not valid for image outputs")
+		}
+		if opts.Framerate != 0 && !opts.AnimatedWebP(sourceType, targetFormat) {
+			return errors.New("framerate is not valid for still image outputs")
 		}
 	}
 	if selected.MediaType == "audio" {
@@ -584,24 +636,26 @@ func ValidateContext(ctx context.Context, sourceType, targetFormat, preset strin
 	return nil
 }
 
-func ApplyPreset(targetFormat, preset string, opts Options) Options {
+func (opts Options) AnimatedWebP(sourceType, targetFormat string) bool {
+	return sourceType == "video" && targetFormat == "webp" && !opts.StillFrame
+}
+
+func ApplyPreset(sourceType, targetFormat, preset string, opts Options) Options {
 	if preset == "" {
 		preset = "balanced"
 	}
-	switch targetFormat {
-	case "gif":
+	switch {
+	case targetFormat == "gif" || opts.AnimatedWebP(sourceType, targetFormat):
 		if opts.MaxWidth == 0 {
-			opts.MaxWidth = presetInt(gifPresetWidths, preset)
+			opts.MaxWidth = presetInt(animationPresetWidths, preset)
 		}
 		if opts.Framerate == 0 {
-			opts.Framerate = presetInt(gifPresetFramerates, preset)
+			opts.Framerate = presetInt(animationPresetFramerates, preset)
 		}
-	default:
-		if outputKind(targetFormat) == "video" && opts.MaxHeight == 0 {
-			opts.MaxHeight = presetInt(videoPresetMaxHeights, preset)
-		}
+	case outputKind(targetFormat) == "video" && !opts.OriginalSize && opts.MaxHeight == 0:
+		opts.MaxHeight = presetInt(videoPresetMaxHeights, preset)
 	}
-	if outputKind(targetFormat) == "image" && opts.Quality == 0 {
+	if (targetFormat == "jpg" || targetFormat == "jpeg" || targetFormat == "webp") && !opts.Lossless && opts.Quality == 0 {
 		opts.Quality = presetInt(imagePresetQualities, preset)
 	}
 	return opts
@@ -679,6 +733,40 @@ func LegacyOptions(values map[string]string) (format, preset string, opts Option
 		if err != nil {
 			err = errors.New("framerate must be a number")
 			return
+		}
+	}
+	for key, dst := range map[string]*int64{"startMs": &opts.StartMS, "endMs": &opts.EndMS} {
+		if v := values[key]; v != "" {
+			*dst, err = strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				err = fmt.Errorf("%s must be an integer in milliseconds", key)
+				return
+			}
+		}
+	}
+	for key, dst := range map[string]*bool{
+		"stillFrame": &opts.StillFrame, "lossless": &opts.Lossless, "mirror": &opts.Mirror,
+		"originalSize": &opts.OriginalSize, "mute": &opts.Mute,
+	} {
+		if v := values[key]; v != "" {
+			*dst, err = strconv.ParseBool(v)
+			if err != nil {
+				err = fmt.Errorf("%s must be true or false", key)
+				return
+			}
+		}
+	}
+	opts.Crop = values["crop"]
+	for key, dst := range map[string]*int{
+		"speedPercent": &opts.SpeedPercent, "rotation": &opts.Rotation, "channels": &opts.Channels,
+		"gainDb": &opts.GainDB, "sampleRate": &opts.SampleRate, "quality": &opts.Quality,
+	} {
+		if v := values[key]; v != "" {
+			*dst, err = strconv.Atoi(v)
+			if err != nil {
+				err = fmt.Errorf("%s must be a number", key)
+				return
+			}
 		}
 	}
 	if v := values["gifLoop"]; v != "" {

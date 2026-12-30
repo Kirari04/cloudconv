@@ -54,7 +54,7 @@ func TestVideoCodecCommandArgs(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			job := &store.Job{ID: "job-id", TargetFormat: tt.format, Preset: "balanced"}
-			cmd := buildFFmpegCommand(context.Background(), job, tt.opts, "in.mp4", "out."+tt.format)
+			cmd := buildFFmpegCommand(context.Background(), job, tt.opts, "video", "in.mp4", "out."+tt.format)
 			for _, value := range tt.want {
 				if !containsArg(cmd.Args, value) {
 					t.Fatalf("expected args to contain %q: %#v", value, cmd.Args)
@@ -161,7 +161,7 @@ func TestAV1CommandArgs(t *testing.T) {
 			defer restore()
 
 			job := &store.Job{ID: "job-id", TargetFormat: tt.format, Preset: tt.preset}
-			cmd := buildFFmpegCommand(context.Background(), job, tt.opts, "in.mp4", "out."+tt.format)
+			cmd := buildFFmpegCommand(context.Background(), job, tt.opts, "video", "in.mp4", "out."+tt.format)
 			for _, value := range tt.want {
 				if !containsArg(cmd.Args, value) {
 					t.Fatalf("expected args to contain %q: %#v", value, cmd.Args)
@@ -364,7 +364,7 @@ func TestExpiredOutputPreservesJobHistory(t *testing.T) {
 	expired := time.Now().UTC().Add(-48 * time.Hour)
 	job := store.Job{
 		ID: "expired", UploadID: upload.ID, Status: "finished", TargetFormat: "png",
-		Preset: "balanced", OptionsJSON: media.EncodeOptions(media.ApplyPreset("png", "balanced", media.Options{})),
+		Preset: "balanced", OptionsJSON: media.EncodeOptions(media.ApplyPreset("image", "png", "balanced", media.Options{})),
 		OutputPath: &path, OutputSizeBytes: &size,
 		CreatedAt: expired, UpdatedAt: expired, FinishedAt: &expired,
 	}

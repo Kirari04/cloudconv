@@ -42,22 +42,31 @@ func TestPresetDetailsMatchApplyPreset(t *testing.T) {
 			t.Fatalf("missing detail for %s", preset)
 		}
 
-		videoApplied := ApplyPreset("mp4", preset, Options{})
+		videoApplied := ApplyPreset("video", "mp4", preset, Options{})
 		if detail.Effects["video"].Values.MaxHeight != videoApplied.MaxHeight {
 			t.Fatalf("%s video detail max height does not match ApplyPreset: %#v vs %#v", preset, detail.Effects["video"].Values, videoApplied)
 		}
 
-		gifApplied := ApplyPreset("gif", preset, Options{})
+		gifApplied := ApplyPreset("video", "gif", preset, Options{})
 		if detail.Effects["gif"].Values.MaxWidth != gifApplied.MaxWidth || detail.Effects["gif"].Values.Framerate != gifApplied.Framerate {
 			t.Fatalf("%s GIF detail values do not match ApplyPreset: %#v vs %#v", preset, detail.Effects["gif"].Values, gifApplied)
 		}
 
-		imageApplied := ApplyPreset("jpg", preset, Options{})
+		animated := ApplyPreset("video", "webp", preset, Options{Loop: true})
+		if animated != detail.Effects["animatedWebp"].Values {
+			t.Fatalf("%s animated WebP values do not match preset: %+v", preset, animated)
+		}
+		still := ApplyPreset("image", "webp", preset, Options{})
+		if still != detail.Effects["image"].Values {
+			t.Fatalf("%s still WebP values do not match preset: %+v", preset, still)
+		}
+
+		imageApplied := ApplyPreset("image", "jpg", preset, Options{})
 		if detail.Effects["image"].Values.Quality != imageApplied.Quality {
 			t.Fatalf("%s image detail quality does not match ApplyPreset: %#v vs %#v", preset, detail.Effects["image"].Values, imageApplied)
 		}
 
-		audioApplied := ApplyPreset("mp3", preset, Options{})
+		audioApplied := ApplyPreset("audio", "mp3", preset, Options{})
 		if detail.Effects["audio"].Values != (Options{}) || audioApplied != (Options{}) {
 			t.Fatalf("%s audio preset should not change options, detail=%#v applied=%#v", preset, detail.Effects["audio"].Values, audioApplied)
 		}
@@ -133,6 +142,48 @@ func TestCodecValidationMatrix(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestVideoSelectionOptions(t *testing.T) {
+	_, preset, opts, err := LegacyOptions(map[string]string{"format": "webp", "stillFrame": "true", "startMs": "2350", "lossless": "true"})
+	if err != nil || opts.StartMS != 2350 || !opts.StillFrame || !opts.Lossless {
+		t.Fatalf("parse still frame options: %+v, %v", opts, err)
+	}
+	still := ApplyPreset("video", "webp", preset, opts)
+	if still.MaxWidth != 0 || still.Framerate != 0 || Validate("video", "webp", preset, still) != nil {
+		t.Fatalf("unexpected still frame preset: %+v", still)
+	}
+	for _, tc := range []struct {
+		source, format string
+		opts           Options
+	}{
+		{"video", "webp", Options{StartMS: -1}},
+		{"video", "gif", Options{StartMS: 1000, EndMS: 1000}},
+		{"video", "webp", Options{StillFrame: true, EndMS: 500}},
+		{"video", "webp", Options{StillFrame: true, Framerate: 10}},
+		{"video", "webp", Options{StillFrame: true, SpeedPercent: 200}},
+		{"video", "webp", Options{SpeedPercent: 401}},
+		{"video", "jpg", Options{Lossless: true}},
+		{"image", "webp", Options{StartMS: 100}},
+		{"audio", "mp3", Options{EndMS: -1}},
+	} {
+		if Validate(tc.source, tc.format, "balanced", tc.opts) == nil {
+			t.Errorf("accepted invalid %s to %s options %+v", tc.source, tc.format, tc.opts)
+		}
+	}
+}
+
+func TestWebPFramerateRequiresVideoInput(t *testing.T) {
+	opts := Options{Framerate: 15}
+	if err := Validate("video", "webp", "balanced", opts); err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate("image", "webp", "balanced", opts); err == nil {
+		t.Fatal("still WebP accepted a frame rate")
+	}
+	if err := Validate("video", "png", "balanced", opts); err == nil {
+		t.Fatal("still PNG accepted a frame rate")
 	}
 }
 
@@ -313,5 +364,32 @@ func TestAutoSelectsSupportedCodecWhenPreferredEncoderIsMissing(t *testing.T) {
 	if err != nil || opts.VideoCodec != "h265" || opts.EffectiveVideoEncoder != "libx265" ||
 		opts.AudioCodec != "mp3" || opts.EffectiveAudioEncoder != "libmp3lame" {
 		t.Fatalf("unexpected auto codecs: %+v, %v", opts, err)
+	}
+}
+
+func TestEditValidation(t *testing.T) {
+	for _, tc := range []struct {
+		format string
+		opts   Options
+	}{
+		{"webp", Options{Crop: "5:0"}},
+		{"jpg", Options{Rotation: 45}},
+		{"gif", Options{Channels: 1}},
+		{"mp4", Options{Mute: true, AudioBitrate: 128}},
+		{"mp4", Options{OriginalSize: true, MaxHeight: 720}},
+		{"wav", Options{GainDB: 25}},
+		{"wav", Options{Mirror: true}},
+		{"mp3", Options{SampleRate: 12345}},
+		{"mp3", Options{Channels: 5}},
+	} {
+		if Validate("video", tc.format, "balanced", tc.opts) == nil {
+			t.Errorf("accepted incompatible edits for %s: %+v", tc.format, tc.opts)
+		}
+	}
+	if err := ValidateSource(ProbeInfo{HasVideo: true}, "mp3"); err == nil {
+		t.Error("accepted a silent video for audio extraction")
+	}
+	if err := ValidateSource(ProbeInfo{HasVideo: true}, "mp4"); err != nil {
+		t.Error(err)
 	}
 }

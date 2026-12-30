@@ -15,6 +15,7 @@ export type QueueItemLike = {
   uploadPercent?: number;
   convertPercent?: number;
   hasFile: boolean;
+  sourceFile?: File;
 };
 
 export const ACTIVE: ReadonlySet<ItemStatus> = new Set(['waiting', 'uploading', 'paused', 'queued', 'converting']);
@@ -29,7 +30,13 @@ export function isStartable(item: QueueItemLike) {
 export function nextUploads(items: QueueItemLike[], maxConcurrent: number) {
   const busy = items.filter((item) => HOLDS_UPLOAD_SLOT.has(item.status)).length;
   const free = Math.max(0, Math.max(1, maxConcurrent) - busy);
-  return items.filter((item) => item.status === 'waiting' && item.hasFile).slice(0, free);
+  // Only one output at a time may upload a given local File. Other files can run in parallel.
+  const uploading = new Set(items.filter((item) => HOLDS_UPLOAD_SLOT.has(item.status)).map((item) => item.sourceFile));
+  return items.filter((item) => {
+    if (item.status !== 'waiting' || !item.hasFile || (item.sourceFile && uploading.has(item.sourceFile))) return false;
+    if (item.sourceFile) uploading.add(item.sourceFile);
+    return true;
+  }).slice(0, free);
 }
 
 export type QueueSummary = {
@@ -81,6 +88,7 @@ export function itemPercent(item: Pick<QueueItemLike, 'status' | 'uploadPercent'
 
 /** Group label for a target format, relative to the input media type. */
 export function formatGroupLabel(input: MediaType, outputKind: string) {
+  if (outputKind === 'animation') return 'Animation';
   if (input === 'video') return outputKind === 'video' ? 'Video' : outputKind === 'audio' ? 'Extract audio' : 'Still image';
   if (input === 'image') return outputKind === 'video' ? 'Animation' : 'Image';
   return outputKind === 'audio' ? 'Audio' : outputKind;

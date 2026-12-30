@@ -3,6 +3,7 @@ package jobs
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -100,7 +101,7 @@ func TestAdvertisedFormatConversions(t *testing.T) {
 				if format.MediaType == "video" && kind == "video" {
 					audioStreams = 2
 				}
-				assertConvertedOutput(t, output, want, audioStreams)
+				assertFormatConversion(t, output, kind, want, audioStreams)
 				if kind == format.MediaType && !t.Failed() {
 					created[format.ID] = output
 				}
@@ -128,13 +129,143 @@ func TestAdvertisedFormatConversions(t *testing.T) {
 								audioStreams = 2
 							}
 							path := convertFixture(t, s, source, output.ID, media.Options{})
-							assertConvertedOutput(t, path, formatExpectations[output.ID], audioStreams)
+							assertFormatConversion(t, path, input.MediaType, formatExpectations[output.ID], audioStreams)
 						})
 					}
 				})
 			}
 		})
 	}
+}
+
+func assertFormatConversion(t *testing.T, path, sourceType string, want expectedOutput, audioStreams int) {
+	t.Helper()
+	if sourceType == "video" && want.video == "webp" {
+		assertAnimatedWebP(t, path, 1)
+		return
+	}
+	assertConvertedOutput(t, path, want, audioStreams)
+}
+
+func TestMP4ToAnimatedWebP(t *testing.T) {
+	s, dir := newMediaTestService(t)
+	source := createMediaFixture(t, s, dir, "clip.mp4", "video",
+		"-f", "lavfi", "-i", "testsrc2=size=128x96:rate=24:duration=1", "-c:v", "libx264")
+	path := convertFixture(t, s, source, "webp", media.Options{Loop: true, Framerate: 5, MaxWidth: 80, Quality: 75})
+	width, frames := assertAnimatedWebP(t, path, 0)
+	if width != 80 || frames != 5 {
+		t.Fatalf("got width %d with %d frames, want width 80 with 5 frames", width, frames)
+	}
+}
+
+func TestVideoFrameSelection(t *testing.T) {
+	s, dir := newMediaTestService(t)
+	// Red, green, blue and white each last 500 ms. A seek between frames must
+	// return the displayed color even when there is no later frame.
+	source := createMediaFixture(t, s, dir, "colors.mp4", "video",
+		"-f", "lavfi", "-i", "color=red:s=64x64:r=4:d=0.5[r];color=lime:s=64x64:r=4:d=0.5[g];color=blue:s=64x64:r=4:d=0.5[b];color=white:s=64x64:r=4:d=0.5[w];[r][g][b][w]concat=n=4:v=1:a=0",
+		"-f", "lavfi", "-i", "sine=duration=2.1", "-c:v", "libx264", "-sc_threshold", "0")
+	for _, tc := range []struct {
+		format string
+		ms     int64
+		want   [3]byte
+	}{
+		{"webp", 0, [3]byte{255, 0, 0}},
+		{"png", 499, [3]byte{255, 0, 0}},
+		{"webp", 500, [3]byte{0, 255, 0}},
+		{"jpg", 1150, [3]byte{0, 0, 255}},
+		{"webp", 1999, [3]byte{255, 255, 255}},
+		{"png", 2099, [3]byte{255, 255, 255}},
+	} {
+		t.Run(fmt.Sprintf("%s_%d", tc.format, tc.ms), func(t *testing.T) {
+			webp := tc.format == "webp"
+			path := convertFixture(t, s, source, tc.format, media.Options{StillFrame: webp, StartMS: tc.ms, Lossless: webp})
+			assertConvertedOutput(t, path, formatExpectations[tc.format], 0)
+			got, err := exec.CommandContext(t.Context(), "ffmpeg", "-v", "error", "-i", path, "-vf", "scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-").Output()
+			if err != nil || len(got) != 3 {
+				t.Fatalf("read pixel: %v, %v", got, err)
+			}
+			for i, v := range tc.want {
+				if diff := int(v) - int(got[i]); diff < -10 || diff > 10 {
+					t.Fatalf("got %v at %dms, want %v", got, tc.ms, tc.want)
+				}
+			}
+		})
+	}
+	job := runConversionFixture(t, s, source, "png", media.Options{StartMS: 2200})
+	if job.Status != "error" || s.JobResponse(t.Context(), job, "")["error"] != invalidTimeSelection {
+		t.Fatalf("expected a time selection error, got %+v", job)
+	}
+}
+
+func TestTrimAndSpeed(t *testing.T) {
+	s, dir := newMediaTestService(t)
+	source := createMediaFixture(t, s, dir, "clip.mp4", "video",
+		"-f", "lavfi", "-i", "testsrc2=size=128x96:rate=30:duration=3",
+		"-f", "lavfi", "-i", "sine=duration=3", "-c:v", "libx264", "-c:a", "aac")
+	opts := media.Options{StartMS: 500, EndMS: 1500}
+	for _, format := range []string{"mp4", "wav", "gif"} {
+		path := convertFixture(t, s, source, format, opts)
+		file, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		duration := getFileDuration(t.Context(), file)
+		file.Close()
+		if duration < 0.95 || duration > 1.05 {
+			t.Errorf("%s clip duration = %fs, want 1s", format, duration)
+		}
+	}
+	opts.SpeedPercent, opts.Framerate, opts.Lossless = 200, 10, true
+	path := convertFixture(t, s, source, "webp", opts)
+	_, frames := assertAnimatedWebP(t, path, 1)
+	if frames != 5 {
+		t.Fatalf("got %d frames, want 5 at double speed", frames)
+	}
+}
+
+// FFprobe versions without animated WebP decoding report zero frames. Inspect
+// the RIFF chunks so a single-frame WebP cannot pass as an animation.
+func assertAnimatedWebP(t *testing.T, path string, wantLoop uint16) (width, frames int) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 12 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		t.Fatal("invalid WebP header")
+	}
+	hasAnimation := false
+	for data = data[12:]; len(data) >= 8; {
+		size := int(binary.LittleEndian.Uint32(data[4:8]))
+		next := 8 + size + size%2
+		if next > len(data) {
+			t.Fatal("truncated WebP chunk")
+		}
+		chunk := data[8 : 8+size]
+		switch string(data[:4]) {
+		case "VP8X":
+			if size != 10 || chunk[0]&2 == 0 {
+				t.Fatal("missing WebP animation flag")
+			}
+			width = 1 + int(binary.LittleEndian.Uint32(chunk[4:8])&0xffffff)
+		case "ANIM":
+			if size != 6 || binary.LittleEndian.Uint16(chunk[4:]) != wantLoop {
+				t.Fatalf("expected WebP loop count %d", wantLoop)
+			}
+			hasAnimation = true
+		case "ANMF":
+			if size <= 16 || binary.LittleEndian.Uint32(chunk[12:16])&0xffffff == 0 {
+				t.Fatal("empty WebP frame or zero duration")
+			}
+			frames++
+		}
+		data = data[next:]
+	}
+	if !hasAnimation || width == 0 || frames < 2 {
+		t.Fatalf("expected animated WebP, got width %d and %d frames", width, frames)
+	}
+	return width, frames
 }
 
 func TestGIFConvertsToVP9(t *testing.T) {
@@ -479,5 +610,45 @@ func assertConvertedOutput(t *testing.T, path string, want expectedOutput, audio
 	}
 	if videoCount != wantVideoCount || audioCount != audioStreams {
 		t.Errorf("decoded %d video and %d audio streams, want %d video and %d audio", videoCount, audioCount, wantVideoCount, audioStreams)
+	}
+}
+
+func TestSharedMediaEdits(t *testing.T) {
+	s, dir := newMediaTestService(t)
+	video := createVideoFixture(t, s, dir)
+	photo := createMediaFixture(t, s, dir, "photo.png", "image",
+		"-f", "lavfi", "-i", "testsrc=size=128x96", "-frames:v", "1", "-threads", "1", "-c:v", "png")
+	edits := media.Options{Rotation: 90, Mirror: true, Crop: "4:5"}
+	for _, format := range []string{"png", "gif", "mp4"} {
+		t.Run(format, func(t *testing.T) {
+			source, opts := video, edits
+			if format == "png" {
+				source = photo
+			} else if format == "mp4" {
+				opts.Mute, opts.OriginalSize = true, true
+			}
+			output := convertFixture(t, s, source, format, opts)
+			want := formatExpectations[format]
+			want.width, want.height, want.audio = 96, 120, ""
+			assertConvertedOutput(t, output, want, 0)
+		})
+	}
+	webp := convertFixture(t, s, video, "webp", edits)
+	if width, _ := assertAnimatedWebP(t, webp, 1); width != 96 {
+		t.Fatalf("WebP crop width = %d", width)
+	}
+	audioEdits := media.Options{Channels: 2, GainDB: -6}
+	path := convertFixture(t, s, video, "webm", audioEdits)
+	want := formatExpectations["webm"]
+	want.channels = 2
+	assertConvertedOutput(t, path, want, 2)
+	audioEdits.SampleRate = 22050
+	wav := convertFixture(t, s, video, "wav", audioEdits)
+	want = formatExpectations["wav"]
+	want.channels = 2
+	assertConvertedOutput(t, wav, want, 1)
+	raw, err := os.ReadFile(wav)
+	if err != nil || len(raw) < 28 || binary.LittleEndian.Uint32(raw[24:28]) != 22050 {
+		t.Fatalf("unexpected WAV sample rate or invalid header: %v", err)
 	}
 }
